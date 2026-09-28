@@ -1,2 +1,11 @@
-# Tested with Python 3.13, numpy 2.3.5
+# Tested with Python 3.13: numpy 2.5.3, sympy 1.14.0, snappy 3.3.2
+# (spherogram 2.4.1), database_knotinfo 2026.9.1.
+# On Windows with the Microsoft Store Python, install into a venv
+# (.venv/) instead: snappy pulls in jedi, whose paths exceed MAX_PATH there.
+
+# quandle.py, parabolic.py
 numpy
+# check_knotinfo.py (validation against KnotInfo and spherogram)
+sympy
+snappy
+database_knotinfo
