@@ -27,7 +27,8 @@ Coloring:
  
 This module gives you:
     Quandle            - Cayley-table quandle with alexander()/dihedral() constructors
-    Diagram            - crossings as (in_arc, over_arc, out_arc, sign) tuples
+    Diagram            - crossings as (in_arc, over_arc, out_arc, sign) tuples;
+                         Diagram.from_pd builds one from a PD code
     find_colorings     - brute-force enumeration of Col_X(D)
     build_hetero_graph - turn (Diagram, Quandle, coloring) into feature arrays
     reflection_embed   - map a Z/n (dihedral quandle) coloring to affine reflection
@@ -103,7 +104,9 @@ class Diagram:
     n_arcs: int
     # each crossing: (in_arc, over_arc, out_arc, sign)
     crossings: List[Tuple[int, int, int, int]]
- 
+    # PD code this diagram was built from, if any; it keeps the planar embedding
+    pd: Optional[List[Tuple[int, int, int, int]]] = None
+
     @staticmethod
     def trefoil() -> "Diagram":
         # standard 3-crossing diagram, arcs 0,1,2, all positive crossings
@@ -116,13 +119,59 @@ class Diagram:
                 (2, 0, 1, 1),
             ],
         )
- 
-    # NOTE: add more Diagram.from_pd(...) constructors here as you bring in
-    # real PD codes (e.g. from KnotInfo) for larger test knots. The trefoil
-    # above is hand-verified against Delta_K(-1)=3 below; don't trust a
-    # hand-typed crossing list for anything past 3 crossings without the
-    # same check.
- 
+
+    @staticmethod
+    def from_pd(pd) -> "Diagram":
+        """
+        Build a knot diagram from a PD code in the KnotInfo / KnotAtlas /
+        spherogram convention: crossing (a, b, c, d) lists its four edge labels
+        counterclockwise starting from the incoming under-edge a, so c is the
+        outgoing under-edge and b, d lie on the over-strand. Every edge label
+        appears exactly twice. Knots only (one component).
+
+        Crossing i keeps index i. Arc k is the k-th arc met walking the knot
+        from the outgoing under-edge of crossing 0. The sign is +1 when the
+        over-strand runs d -> b and -1 when it runs b -> d, which is
+        spherogram's Crossing.sign. At a +1 crossing the under-strand passes
+        from the right of the over-strand to its left, and out = in * over.
+
+        check_knotinfo.py validates this against every KnotInfo knot.
+        """
+        pd = [tuple(int(e) for e in x) for x in pd]
+        if not pd or any(len(x) != 4 for x in pd):
+            raise ValueError("a PD code needs at least one crossing of 4 edge labels")
+        where: Dict[int, List[Tuple[int, int]]] = {}
+        for ci, x in enumerate(pd):
+            for slot, e in enumerate(x):
+                where.setdefault(e, []).append((ci, slot))
+        if any(len(v) != 2 for v in where.values()):
+            raise ValueError("each PD edge label must appear exactly twice")
+
+        # walk the knot, entering crossing 0 along its incoming under-edge;
+        # each step leaves the current crossing through the opposite slot
+        arc_of: Dict[int, int] = {}
+        over_in: Dict[int, int] = {}      # crossing -> slot where the over-strand enters
+        n_arcs = 0
+        ci, slot = 0, 0
+        for _ in range(2 * len(pd)):
+            if slot == 2:
+                raise ValueError(f"edge enters crossing {ci} at its outgoing under-slot")
+            if slot == 0:                   # passing under starts a new arc
+                n_arcs += 1
+            else:
+                over_in[ci] = slot
+            out_slot = (slot + 2) % 4
+            e = pd[ci][out_slot]
+            arc_of[e] = n_arcs - 1
+            a, b = where[e]
+            ci, slot = b if a == (ci, out_slot) else a
+        if (ci, slot) != (0, 0) or len(arc_of) != len(where):
+            raise ValueError("PD code is not a single closed component")
+
+        crossings = [(arc_of[a], arc_of[b], arc_of[c], 1 if over_in[ci] == 3 else -1)
+                     for ci, (a, b, c, d) in enumerate(pd)]
+        return Diagram(n_arcs, crossings, pd)
+
  
 # --------------------------------------------------------------------------
 # Colorings
@@ -249,36 +298,53 @@ if __name__ == "__main__":
     from math import gcd
 
     # --- sanity check against the Alexander polynomial ---
-    # Delta_trefoil(t) = t^2 - t + 1. On this diagram, fixing arc 0 to 0 forces
-    # arc 2 = (1-t)*arc 1 and Delta(t)*arc 1 = 0, so the Alexander quandle
-    # (Z/n, t) has exactly n * gcd(Delta(t), n) colorings. t = n-1 = -1 is the
-    # dihedral case, n * gcd(det, n) with det = |Delta(-1)| = 3.
-    # The mirror (same arcs, all signs -1) must give the same counts; it is the
-    # only check that exercises inv_op.
+    # Hand-typed trefoil, its mirror (same arcs, all signs -1), and PD codes in
+    # KnotInfo's convention: its 3_1 is the right-handed trefoil (all signs +1),
+    # 4_1 has mixed signs, and a one-crossing kink is the unknot.
     trefoil = Diagram.trefoil()
     mirror = Diagram(trefoil.n_arcs,
                      [(a, b, c, -s) for (a, b, c, s) in trefoil.crossings])
-    dihedral_counts = {}
+    t31 = Diagram.from_pd([(1, 5, 2, 4), (3, 1, 4, 6), (5, 3, 6, 2)])
+    f41 = Diagram.from_pd([(4, 2, 5, 1), (8, 6, 1, 5), (6, 3, 7, 4), (2, 7, 3, 8)])
+    kink = Diagram.from_pd([(1, 1, 2, 2)])
+    assert [c[3] for c in t31.crossings] == [1, 1, 1]
+    assert sorted(c[3] for c in f41.crossings) == [-1, -1, 1, 1]
+    assert (t31.n_arcs, f41.n_arcs, kink.n_arcs) == (3, 4, 1)
+
+    # All of these have a cyclic Alexander module Z[t^+-1]/(Delta), so the
+    # Alexander quandle (Z/n, t) has exactly n * gcd(Delta(t), n) colorings:
+    # one free translation times the solutions of Delta(t)*x = 0 in Z/n.
+    # t = n-1 = -1 is the dihedral case, n * gcd(det, n). The mirror and 4_1
+    # are what exercise inv_op.
+    cases = {
+        "trefoil": (trefoil, lambda t: t * t - t + 1),
+        "mirror":  (mirror,  lambda t: t * t - t + 1),
+        "3_1 pd":  (t31,     lambda t: t * t - t + 1),
+        "4_1 pd":  (f41,     lambda t: t * t - 3 * t + 1),
+        "kink pd": (kink,    lambda t: 1),
+    }
+    dihedral_counts = {name: {} for name in cases}
     for n in range(2, 8):
         for t in range(1, n):
             if gcd(t, n) != 1:
                 continue
             Q = Quandle.alexander(n, t)
             assert Q.is_quandle(), f"Alexander (Z/{n}, t={t}) failed quandle axioms"
-            predicted = n * gcd(t * t - t + 1, n)
-            for D in (trefoil, mirror):
+            for name, (D, delta) in cases.items():
                 cols = find_colorings(D, Q)
-                assert len(cols) == predicted, (n, t, len(cols), predicted)
-            if t == n - 1:
-                dihedral_counts[n] = len(cols)
-                # every coloring must satisfy the Wirtinger relations as reflections
-                for c in cols:
-                    R = reflection_embed(c, n)
-                    for (a_in, a_over, a_out, _) in trefoil.crossings:
-                        assert np.array_equal((R[a_over] @ R[a_in] @ R[a_over]) % n,
-                                              R[a_out])
-    print("trefoil and mirror: Alexander coloring counts == n*gcd(Delta(t), n), n = 2..7")
-    print("dihedral counts by n:", dihedral_counts)
+                predicted = n * gcd(delta(t), n)
+                assert len(cols) == predicted, (name, n, t, len(cols), predicted)
+                if t == n - 1:
+                    dihedral_counts[name][n] = len(cols)
+                    # every coloring must satisfy the Wirtinger relations as reflections
+                    for c in cols:
+                        R = reflection_embed(c, n)
+                        for (a_in, a_over, a_out, _) in D.crossings:
+                            assert np.array_equal((R[a_over] @ R[a_in] @ R[a_over]) % n,
+                                                  R[a_out])
+    print("Alexander coloring counts == n*gcd(Delta(t), n) for n = 2..7 on:", ", ".join(cases))
+    for name, counts in dihedral_counts.items():
+        print(f"  {name:8s} dihedral counts by n: {counts}")
 
     # --- build one heterogeneous graph example ---
     Q3 = Quandle.dihedral(3)

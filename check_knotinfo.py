@@ -1,0 +1,219 @@
+"""
+check_knotinfo.py
+
+Validate Diagram.from_pd against KnotInfo and spherogram on every KnotInfo knot
+(up to 13 crossings). For each PD code it checks:
+
+  1. arcs: the diagram has one arc per crossing (true for any knot diagram
+     with at least one crossing);
+  2. determinant: |det| of the reduced Fox matrix equals KnotInfo's determinant;
+  3. signs: every crossing sign equals spherogram's Crossing.sign on the same
+     PD code, and KnotInfo's positive_pd_notation has all signs equal: +1 up
+     to 11 crossings, and -1 for the 12-crossing entries, which KnotInfo
+     writes clockwise (i.e. mirrored);
+  4. Alexander polynomial (up to --alex-max crossings): the reduced matrix of
+     the linearized Wirtinger relations, built with our signs, has determinant
+     +-t^k times KnotInfo's Delta(t). The determinant check alone can't see
+     signs or in/out mix-ups, since at t = -1 the relation is symmetric;
+  5. colorings (up to --enum-max crossings): brute-force find_colorings counts
+     for the dihedral quandle Z/3 and the Alexander quandle (Z/5, t=2) equal
+     p^nullity of the same linear system mod p.
+
+Needs sympy, snappy and database_knotinfo (see requirements.txt). Run from TDLQdl/:
+    .venv/Scripts/python check_knotinfo.py
+"""
+
+from __future__ import annotations
+import argparse
+import ast
+import sys
+import time
+from collections import Counter
+
+import sympy as sp
+from sympy.polys.matrices import DomainMatrix
+import spherogram
+from database_knotinfo import link_list
+
+from quandle import Diagram, Quandle, find_colorings
+
+
+def alexander_matrix(D: Diagram, t):
+    """Rows = crossings, columns = arcs: the linearized Wirtinger relations
+    out = t*in + (1-t)*over (sign +1) and in = t*out + (1-t)*over (sign -1).
+    t may be an int or a sympy symbol; t = -1 gives the Fox matrix."""
+    M = [[0] * D.n_arcs for _ in D.crossings]
+    for r, (a_in, a_over, a_out, sign) in enumerate(D.crossings):
+        src, dst = (a_in, a_out) if sign == 1 else (a_out, a_in)
+        M[r][src] += t
+        M[r][a_over] += 1 - t
+        M[r][dst] -= 1
+    return M
+
+
+def reduced(M):
+    return [row[:-1] for row in M[:-1]]
+
+
+def bareiss_det(M) -> int:
+    """Exact integer determinant (fraction-free Gaussian elimination)."""
+    M = [row[:] for row in M]
+    n = len(M)
+    if n == 0:
+        return 1
+    sign, prev = 1, 1
+    for k in range(n - 1):
+        if M[k][k] == 0:
+            swap = next((i for i in range(k + 1, n) if M[i][k] != 0), None)
+            if swap is None:
+                return 0
+            M[k], M[swap] = M[swap], M[k]
+            sign = -sign
+        for i in range(k + 1, n):
+            for j in range(k + 1, n):
+                M[i][j] = (M[i][j] * M[k][k] - M[i][k] * M[k][j]) // prev
+        prev = M[k][k]
+    return sign * M[-1][-1]
+
+
+def nullity_mod_p(M, p: int) -> int:
+    M = [[x % p for x in row] for row in M]
+    rank, ncols = 0, len(M[0])
+    for col in range(ncols):
+        piv = next((r for r in range(rank, len(M)) if M[r][col]), None)
+        if piv is None:
+            continue
+        M[rank], M[piv] = M[piv], M[rank]
+        inv = pow(M[rank][col], -1, p)
+        M[rank] = [(x * inv) % p for x in M[rank]]
+        for r in range(len(M)):
+            if r != rank and M[r][col]:
+                f = M[r][col]
+                M[r] = [(x - f * y) % p for x, y in zip(M[r], M[rank])]
+        rank += 1
+    return ncols - rank
+
+
+T = sp.symbols("t")
+
+
+def normalized_coeffs(expr):
+    """Coefficients of a polynomial in t after dividing out the lowest power of
+    t and fixing the overall sign, so +-t^k * Delta compares equal to Delta."""
+    coeffs = sp.Poly(sp.expand(expr), T).all_coeffs()[::-1]    # constant term first
+    while coeffs and coeffs[0] == 0:
+        coeffs.pop(0)
+    if coeffs and coeffs[0] < 0:
+        coeffs = [-c for c in coeffs]
+    return coeffs
+
+
+def alexander_from_diagram(D: Diagram):
+    dm = DomainMatrix.from_list_sympy(D.n_arcs - 1, D.n_arcs - 1,
+                                      reduced(alexander_matrix(D, T)))
+    return dm.domain.to_sympy(dm.det())
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
+    ap.add_argument("--max-crossings", type=int, default=13)
+    ap.add_argument("--alex-max", type=int, default=10,
+                    help="check the Alexander polynomial up to this many crossings")
+    ap.add_argument("--enum-max", type=int, default=8,
+                    help="brute-force coloring counts up to this many crossings")
+    args = ap.parse_args()
+
+    knots = [k for k in link_list()[1:] if k["pd_notation"]]
+    knots = [k for k in knots if int(k["crossing_number"]) <= args.max_crossings]
+    Q3, Q5 = Quandle.dihedral(3), Quandle.alexander(5, 2)
+
+    failures = []
+    mirrored_positive = []
+    checked = Counter()
+    three_colorings = {}
+    start = time.time()
+    for k in knots:
+        name, c = k["name"], int(k["crossing_number"])
+        pd = ast.literal_eval(k["pd_notation"])
+        D = Diagram.from_pd(pd)
+
+        # 1. arcs
+        if not (len(pd) == c == D.n_arcs):
+            failures.append((name, "arcs", len(pd), D.n_arcs))
+        checked["arcs"] += 1
+
+        # 2. determinant
+        det = abs(bareiss_det(reduced(alexander_matrix(D, -1))))
+        if det != int(k["determinant"]):
+            failures.append((name, "determinant", det, k["determinant"]))
+        checked["determinant"] += 1
+
+        # 3. signs, against spherogram and against KnotInfo's positive diagrams
+        L = spherogram.Link(pd)
+        sph = {x.label: x.sign for x in L.crossings}
+        ours = {i: x[3] for i, x in enumerate(D.crossings)}
+        if sph != ours:
+            failures.append((name, "signs vs spherogram", ours, sph))
+        checked["signs vs spherogram"] += 1
+        if k["positive"] == "Y" and k["positive_pd_notation"]:
+            P = Diagram.from_pd(ast.literal_eval(k["positive_pd_notation"]))
+            signs = {x[3] for x in P.crossings}
+            if signs == {1}:
+                checked["positive_pd all +1"] += 1
+            elif signs == {-1}:
+                # KnotInfo writes its 12-crossing positive_pd_notation clockwise
+                # (all 137 come out all -1; reversing (a,b,c,d) -> (a,d,c,b)
+                # makes them all +1). A mirror is fine; mixed signs are not.
+                checked["positive_pd all -1 (mirrored)"] += 1
+                mirrored_positive.append(c)
+            else:
+                failures.append((name, "positive_pd has mixed signs", P.crossings))
+
+        # 4. Alexander polynomial
+        if c <= args.alex_max:
+            ours_alex = normalized_coeffs(alexander_from_diagram(D))
+            ki_alex = normalized_coeffs(sp.sympify(k["alexander_polynomial"].replace("^", "**"),
+                                                   locals={"t": T}))
+            if ours_alex != ki_alex:
+                failures.append((name, "alexander", ours_alex, ki_alex))
+            checked["alexander"] += 1
+
+        # 5. brute-force coloring counts vs linear algebra mod p
+        if c <= args.enum_max:
+            for Q, p, t in ((Q3, 3, -1), (Q5, 5, 2)):
+                if p ** c > 200_000:
+                    continue
+                count = len(find_colorings(D, Q))
+                predicted = p ** nullity_mod_p(alexander_matrix(D, t), p)
+                if count != predicted:
+                    failures.append((name, f"colorings (Z/{p}, t={t})", count, predicted))
+                checked[f"colorings (Z/{p}, t={t})"] += 1
+                if p == 3:
+                    three_colorings[name] = count
+        elif name == "9_35":
+            three_colorings[name] = 3 ** nullity_mod_p(alexander_matrix(D, -1), 3)
+
+    by_crossings = Counter(int(k["crossing_number"]) for k in knots)
+    print(f"{len(knots)} KnotInfo knots, crossings {min(by_crossings)}..{max(by_crossings)}, "
+          f"{time.time() - start:.1f}s")
+    for what, n in checked.items():
+        print(f"  {what:32s} checked on {n:5d} knots")
+    if mirrored_positive:
+        print(f"  note: KnotInfo positive_pd_notation is mirrored for "
+              f"{dict(Counter(mirrored_positive))} (crossings: count)")
+    if "9_35" in three_colorings:
+        print(f"  9_35 = P(3,3,3): {three_colorings['9_35']} three-colorings (expected 27)")
+        if three_colorings["9_35"] != 27:
+            failures.append(("9_35", "three-colorings", three_colorings["9_35"], 27))
+
+    if failures:
+        print(f"\n{len(failures)} FAILURES, first 10:")
+        for f in failures[:10]:
+            print("  ", f)
+        return 1
+    print("\nall checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
