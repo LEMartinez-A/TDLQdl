@@ -1,6 +1,6 @@
 """
-quandle_gnn.py
- 
+quandle.py
+
 Represent knot diagrams as heterogeneous graphs (arc-nodes + crossing-nodes)
 carrying quandle-coloring data as node/edge features, suitable as input to a
 GNN (PyTorch Geometric HeteroData, DGL heterograph, or a plain message-passing
@@ -30,8 +30,8 @@ This module gives you:
     Diagram            - crossings as (in_arc, over_arc, out_arc, sign) tuples
     find_colorings     - brute-force enumeration of Col_X(D)
     build_hetero_graph - turn (Diagram, Quandle, coloring) into feature arrays
-    parabolic_embed    - map a Z/n (dihedral quandle) coloring to SL_2 parabolic
-                         matrices, for the augmented-quandle / representation view
+    reflection_embed   - map a Z/n (dihedral quandle) coloring to affine reflection
+                         matrices, so the quandle operation becomes conjugation
 """
  
 from __future__ import annotations
@@ -218,59 +218,85 @@ def to_pyg(hg: HeteroGraph) -> HeteroData:
  
  
 # --------------------------------------------------------------------------
-# Parabolic SL_2 embedding (augmented / conjugation quandle view)
+# Reflection embedding (conjugation quandle view)
 # --------------------------------------------------------------------------
- 
-def parabolic_embed(coloring: np.ndarray, n: int) -> np.ndarray:
+
+def reflection_embed(coloring: np.ndarray, n: int) -> np.ndarray:
     """
-    Map a dihedral-quandle (Z/n, t=-1) coloring to parabolic matrices
-        P_k = [[1, 0], [k, 1]]   in SL(2, Z/n)
-    satisfying   P_a * P_b := P_b P_a P_b^{-1}  <->  a*b = 2b - a (mod n),
-    i.e. exactly the dihedral quandle operation. Returns (n_arcs, 2, 2) array;
-    flatten to (n_arcs, 4) as a node-feature block if you want the
-    representation-variety coordinates directly rather than a categorical label.
+    Map a dihedral-quandle (Z/n, t=-1) coloring to the affine reflections
+        R_k = [[-1, k], [0, 1]]   (x -> k - x, acting on (x, 1)^T over Z/n)
+    Since R_b R_a R_b^{-1} = R_{2b-a}, the dihedral operation a*b = 2b - a
+    becomes conjugation, so a valid coloring satisfies the Wirtinger relations
+    as matrices. Returns an (n_arcs, 2, 2) int array reduced mod n; flatten to
+    (n_arcs, 4) as a node-feature block if you want matrix coordinates rather
+    than a categorical label.
+
+    These have det -1, so they are not in SL_2. (The old parabolic_embed used
+    P_k = [[1,0],[k,1]], which all commute, so conjugation did nothing.) For
+    the parabolic SL_2 view use parabolic.parabolic_operation.
     """
     mats = np.zeros((len(coloring), 2, 2), dtype=int)
     for i, k in enumerate(coloring):
-        mats[i] = np.array([[1, 0], [int(k) % n, 1]])
+        mats[i] = np.array([[-1 % n, int(k) % n], [0, 1]])
     return mats
- 
- 
+
+
 # --------------------------------------------------------------------------
 # self-test
 # --------------------------------------------------------------------------
- 
+
 if __name__ == "__main__":
-    import sympy as sp
- 
-    # --- sanity check against classical Fox coloring / Alexander polynomial ---
+    from math import gcd
+
+    # --- sanity check against the Alexander polynomial ---
+    # Delta_trefoil(t) = t^2 - t + 1. On this diagram, fixing arc 0 to 0 forces
+    # arc 2 = (1-t)*arc 1 and Delta(t)*arc 1 = 0, so the Alexander quandle
+    # (Z/n, t) has exactly n * gcd(Delta(t), n) colorings. t = n-1 = -1 is the
+    # dihedral case, n * gcd(det, n) with det = |Delta(-1)| = 3.
+    # The mirror (same arcs, all signs -1) must give the same counts; it is the
+    # only check that exercises inv_op.
     trefoil = Diagram.trefoil()
-    for n in [2, 3, 4, 5]:
-        Q = Quandle.dihedral(n)
-        assert Q.is_quandle(), f"table for n={n} failed quandle axioms"
-        cols = find_colorings(trefoil, Q)
-        print(f"trefoil, Z/{n} dihedral colorings: {len(cols)}")
- 
-    # Alexander polynomial of trefoil: t^2 - t + 1, so Delta(-1) = 3
-    t = sp.symbols('t')
-    delta = t**2 - t + 1
-    delta_m1 = delta.subs(t, -1)
-    for n in [2, 3, 4, 5]:
-        predicted = n * sp.gcd(delta_m1, n)
-        print(f"  n={n}: predicted n*gcd(Delta(-1),n) = {predicted}")
- 
+    mirror = Diagram(trefoil.n_arcs,
+                     [(a, b, c, -s) for (a, b, c, s) in trefoil.crossings])
+    dihedral_counts = {}
+    for n in range(2, 8):
+        for t in range(1, n):
+            if gcd(t, n) != 1:
+                continue
+            Q = Quandle.alexander(n, t)
+            assert Q.is_quandle(), f"Alexander (Z/{n}, t={t}) failed quandle axioms"
+            predicted = n * gcd(t * t - t + 1, n)
+            for D in (trefoil, mirror):
+                cols = find_colorings(D, Q)
+                assert len(cols) == predicted, (n, t, len(cols), predicted)
+            if t == n - 1:
+                dihedral_counts[n] = len(cols)
+                # every coloring must satisfy the Wirtinger relations as reflections
+                for c in cols:
+                    R = reflection_embed(c, n)
+                    for (a_in, a_over, a_out, _) in trefoil.crossings:
+                        assert np.array_equal((R[a_over] @ R[a_in] @ R[a_over]) % n,
+                                              R[a_out])
+    print("trefoil and mirror: Alexander coloring counts == n*gcd(Delta(t), n), n = 2..7")
+    print("dihedral counts by n:", dihedral_counts)
+
     # --- build one heterogeneous graph example ---
     Q3 = Quandle.dihedral(3)
     cols = find_colorings(trefoil, Q3)
     nontrivial = [c for c in cols if len(set(c.tolist())) > 1]
+    assert (len(cols), len(nontrivial)) == (9, 6)
     print(f"\ntrefoil mod 3: {len(cols)} total, {len(nontrivial)} nontrivial")
     hg = build_hetero_graph(trefoil, Q3, nontrivial[0])
+    assert hg.arc_x.shape == (3, 3) and hg.crossing_x.shape == (3, 1)
+    assert hg.edge_index_a2c.shape == (2, 9) and hg.edge_attr.shape == (9, 4)
     print("arc_x (one-hot colors):\n", hg.arc_x)
     print("crossing_x (signs):\n", hg.crossing_x.ravel())
     print("edge_index arc->crossing:\n", hg.edge_index_a2c)
     print("edge_attr (role one-hot | sign):\n", hg.edge_attr)
- 
-    P = parabolic_embed(nontrivial[0], 3)
-    print("\nparabolic matrices P_k = [[1,0],[k,1]] over Z/3:")
-    for k, m in zip(nontrivial[0], P):
+
+    R = reflection_embed(nontrivial[0], 3)
+    print("\nreflections R_k = [[-1,k],[0,1]] over Z/3:")
+    for k, m in zip(nontrivial[0], R):
         print(f"  color {k} -> \n{m}")
+
+    print("\nall self-test checks passed")
