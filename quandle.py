@@ -1,4 +1,3 @@
-andle gnn · PY
 """
 quandle_gnn.py
  
