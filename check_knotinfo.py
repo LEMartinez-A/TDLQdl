@@ -116,6 +116,7 @@ def alexander_from_diagram(D: Diagram):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
+    ap.add_argument("--min-crossings", type=int, default=3)
     ap.add_argument("--max-crossings", type=int, default=13)
     ap.add_argument("--alex-max", type=int, default=10,
                     help="check the Alexander polynomial up to this many crossings")
@@ -124,7 +125,8 @@ def main() -> int:
     args = ap.parse_args()
 
     knots = [k for k in link_list()[1:] if k["pd_notation"]]
-    knots = [k for k in knots if int(k["crossing_number"]) <= args.max_crossings]
+    knots = [k for k in knots
+             if args.min_crossings <= int(k["crossing_number"]) <= args.max_crossings]
     Q3, Q5 = Quandle.dihedral(3), Quandle.alexander(5, 2)
 
     failures = []
