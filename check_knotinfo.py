@@ -19,6 +19,24 @@ Validate Diagram.from_pd against KnotInfo and spherogram on every KnotInfo knot
      for the dihedral quandle Z/3 and the Alexander quandle (Z/5, t=2) equal
      p^nullity of the same linear system mod p.
 
+and for regions.region_graph on the same PD code:
+
+  6. regions: crossings + 2 regions; boundaries equal to spherogram's
+     Link.faces() read as cyclic sequences of PD edges (spherogram's run
+     clockwise, ours counterclockwise); in every region #labels 1 has the
+     parity of the number of sides; every label is 1 exactly when the diagram
+     is alternating, per spherogram and per KnotInfo's alternating column;
+  7. mirrors: switching every crossing negates every sign and keeps every
+     region and label, and reflecting (a,b,c,d) -> (a,d,c,b) keeps the labels
+     and reverses the boundaries; both flip ref_sign;
+  8. Reidemeister sites: the minimal KnotInfo diagrams have no R1 or R2 site,
+     and the R1, R1-or-R2 and R3 sites match spherogram's detectors.
+
+Checks 6 and 8 run again on tangled diagrams: each knot up to --tangle-max
+crossings gets --tangle-steps random crossing-increasing moves (spherogram's
+backtrack), and then spherogram's R1/R2 simplification, after which no R1 or R2
+site may remain.
+
 Needs sympy, snappy and database_knotinfo (see requirements.txt). Run from TDLQdl/:
     .venv/Scripts/python check_knotinfo.py
 """
@@ -26,6 +44,7 @@ Needs sympy, snappy and database_knotinfo (see requirements.txt). Run from TDLQd
 from __future__ import annotations
 import argparse
 import ast
+import random
 import sys
 import time
 from collections import Counter
@@ -33,9 +52,12 @@ from collections import Counter
 import sympy as sp
 from sympy.polys.matrices import DomainMatrix
 import spherogram
+from spherogram.links.simplify import has_reidemeister_I_or_II, possible_type_III_moves
 from database_knotinfo import link_list
 
 from quandle import Diagram, Quandle, find_colorings
+from regions import (RegionGraph, region_graph, r1_sites, r2_sites, r3_sites,
+                     switch_crossings, least_rotation, boundary_cycles)
 
 
 def alexander_matrix(D: Diagram, t):
@@ -114,6 +136,33 @@ def alexander_from_diagram(D: Diagram):
     return dm.domain.to_sympy(dm.det())
 
 
+def spherogram_cycles(pd, faces) -> Counter:
+    """spherogram faces as cyclic sequences of PD edge labels, clockwise. Corner
+    (c, j) is the head of the face's edge at strand j of c, and spherogram keeps
+    the PD's slots as strand indices."""
+    return Counter(least_rotation(pd[cs.crossing.label][cs.strand_index] for cs in face)
+                   for face in faces)
+
+
+def region_checks(pd, D: Diagram, L) -> tuple[RegionGraph, list, dict]:
+    """Checks 6 and 8 on one diagram, against spherogram's Link L of the same PD.
+    Returns the region graph, its (R1, R2, R3) sites and {check: passed}."""
+    G = region_graph(D)
+    n, deg = len(pd), G.degree()
+    sites = (r1_sites(G), r2_sites(G), r3_sites(G))
+    sph_r1 = any(A in [B for B, _ in A.adjacent] for A in L.crossings)
+    return G, sites, {
+        "regions = crossings + 2": G.n_regions == n + 2 and deg.sum() == 4 * n,
+        "regions vs spherogram": boundary_cycles(G, clockwise=True) == spherogram_cycles(pd, L.faces()),
+        "label parity per region": all(G.label[b].sum() % 2 == len(b) % 2 for b in G.boundary),
+        "all labels 1 iff alternating": bool(G.label.all()) == L.is_alternating(),
+        "R1 sites vs spherogram": bool(sites[0]) == sph_r1,
+        "R1/R2 sites vs spherogram": bool(sites[0] or sites[1]) == has_reidemeister_I_or_II(L),
+        "R3 sites vs spherogram": (boundary_cycles(G, sites[2], clockwise=True)
+                                   == spherogram_cycles(pd, possible_type_III_moves(L))),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
     ap.add_argument("--min-crossings", type=int, default=3)
@@ -122,6 +171,12 @@ def main() -> int:
                     help="check the Alexander polynomial up to this many crossings")
     ap.add_argument("--enum-max", type=int, default=8,
                     help="brute-force coloring counts up to this many crossings")
+    ap.add_argument("--tangle-max", type=int, default=11,
+                    help="tangle the knots up to this many crossings")
+    ap.add_argument("--tangle-steps", type=int, default=10,
+                    help="random crossing-increasing moves per tangled knot")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="each knot is tangled with random.seed(f'{seed}:{name}')")
     args = ap.parse_args()
 
     knots = [k for k in link_list()[1:] if k["pd_notation"]]
@@ -133,7 +188,19 @@ def main() -> int:
     mirrored_positive = []
     checked = Counter()
     three_colorings = {}
+    with_r3 = []
+    tangled_sizes, stuck, stuck_with_r3 = [], 0, 0
     start = time.time()
+
+    def record(name, results, prefix=""):
+        for what, ok in results.items():
+            checked[prefix + what] += 1
+            if not ok:
+                failures.append((name, prefix + what))
+
+    def labels_by_edge(G):
+        return dict(zip(G.segments.tolist(), G.label.tolist()))
+
     for k in knots:
         name, c = k["name"], int(k["crossing_number"])
         pd = ast.literal_eval(k["pd_notation"])
@@ -195,14 +262,59 @@ def main() -> int:
         elif name == "9_35":
             three_colorings[name] = 3 ** nullity_mod_p(alexander_matrix(D, -1), 3)
 
+        # 6, 8. region graph, and Reidemeister sites, against spherogram
+        G, (r1, r2, r3), results = region_checks(pd, D, L)
+        results["minimal: no R1 or R2 site"] = not (r1 or r2)
+        results["all labels 1 iff KnotInfo alternating"] = bool(G.label.all()) == (k["alternating"] == "Y")
+        record(name, results)
+        if r3:
+            with_r3.append(c)
+
+        # 7. mirrors: switched in the same projection, and reflected in the plane
+        S = switch_crossings(D)
+        R = Diagram.from_pd([(x[0], x[3], x[2], x[1]) for x in pd])
+        GS, GR = region_graph(S), region_graph(R)
+        record(name, {
+            "mirrors: signs negated": all([x[3] for x in M.crossings] == [-x[3] for x in D.crossings]
+                                          for M in (S, R)),
+            "mirrors: labels unchanged": labels_by_edge(GS) == labels_by_edge(GR) == labels_by_edge(G),
+            "mirror (switch): same regions": boundary_cycles(GS) == boundary_cycles(G),
+            "mirror (reflect): regions reversed": boundary_cycles(GR) == boundary_cycles(G, clockwise=True),
+            "mirrors: ref_sign flips": GS.ref_sign == GR.ref_sign == -G.ref_sign,
+        })
+
+        # 6, 8 again on a tangled diagram, before and after R1/R2 simplification
+        if c <= args.tangle_max:
+            random.seed(f"{args.seed}:{name}")
+            K = spherogram.Link(pd)
+            K.backtrack(args.tangle_steps)
+            tpd = K.PD_code()
+            tangled_sizes.append(len(tpd))
+            _, _, results = region_checks(tpd, Diagram.from_pd(tpd), spherogram.Link(tpd))
+            record(name, results, "tangled: ")
+            K.simplify("basic")
+            tpd = K.PD_code()
+            _, (t1, t2, t3), results = region_checks(tpd, Diagram.from_pd(tpd), spherogram.Link(tpd))
+            results["no R1 or R2 site left"] = not (t1 or t2)
+            record(name, results, "R1/R2-simplified: ")
+            if len(tpd) > c:
+                stuck += 1
+                stuck_with_r3 += bool(t3)
+
     by_crossings = Counter(int(k["crossing_number"]) for k in knots)
     print(f"{len(knots)} KnotInfo knots, crossings {min(by_crossings)}..{max(by_crossings)}, "
           f"{time.time() - start:.1f}s")
     for what, n in checked.items():
-        print(f"  {what:32s} checked on {n:5d} knots")
+        print(f"  {what:50s} checked on {n:5d} knots")
     if mirrored_positive:
         print(f"  note: KnotInfo positive_pd_notation is mirrored for "
               f"{dict(Counter(mirrored_positive))} (crossings: count)")
+    print(f"  KnotInfo diagrams with an R3 triangle, by crossings: {dict(sorted(Counter(with_r3).items()))}")
+    if tangled_sizes:
+        print(f"  tangled {len(tangled_sizes)} knots with {args.tangle_steps} moves each "
+              f"({min(tangled_sizes)}..{max(tangled_sizes)} crossings); after R1/R2 "
+              f"simplification {stuck} are still above their crossing number "
+              f"({stuck_with_r3} of them with an R3 triangle)")
     if "9_35" in three_colorings:
         print(f"  9_35 = P(3,3,3): {three_colorings['9_35']} three-colorings (expected 27)")
         if three_colorings["9_35"] != 27:
