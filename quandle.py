@@ -30,7 +30,9 @@ This module gives you:
     Diagram            - crossings as (in_arc, over_arc, out_arc, sign) tuples;
                          Diagram.from_pd builds one from a PD code
     find_colorings     - brute-force enumeration of Col_X(D)
-    build_hetero_graph - turn (Diagram, Quandle, coloring) into feature arrays
+    build_hetero_graph - turn (Diagram, Quandle, coloring) into feature arrays;
+                         this arc-crossing graph is kept as a baseline for the
+                         region graph in regions.py
     reflection_embed   - map a Z/n (dihedral quandle) coloring to affine reflection
                          matrices, so the quandle operation becomes conjugation
 """
