@@ -46,15 +46,17 @@ class RegionGraph:
     label: np.ndarray           # (n_seg,)    0 = over-over or under-under, 1 = mixed
     boundary: List[np.ndarray]  # per region, its segments counterclockwise (region on the left)
     corners: List[np.ndarray]   # per region, the crossing where each boundary segment ends
+    darts: List[np.ndarray]     # per region, (k, 2): the (crossing, slot) each boundary segment leaves from
     ref_crossing: int           # the reference crossing, always 0
     ref_sign: int               # its sign: independent of orientation, flips under mirror
     at_ref: np.ndarray          # (n_seg,)    1 for the segments that end at the reference crossing
+    color: Optional[np.ndarray] = None   # (n_seg,) Fox coloring per segment, if one was given
 
     def degree(self) -> np.ndarray:
         return np.array([len(b) for b in self.boundary])
 
 
-def region_graph(diagram: Diagram) -> RegionGraph:
+def region_graph(diagram: Diagram, colors: Optional[Dict[int, int]] = None) -> RegionGraph:
     """
     Trace the regions of a diagram built by Diagram.from_pd.
 
@@ -66,6 +68,9 @@ def region_graph(diagram: Diagram) -> RegionGraph:
 
     In the PD convention slots 0, 2 are under and 1, 3 are over, so a segment
     whose ends sit at slots s and t has label (s + t) % 2.
+
+    colors, a coloring per PD edge as moves.py carries it, goes on the
+    segments: Fox colorings live on arcs, and an arc is a chain of segments.
     """
     pd = diagram.pd
     if pd is None:
@@ -80,21 +85,23 @@ def region_graph(diagram: Diagram) -> RegionGraph:
         return b if a == dart else a
 
     region_of: Dict[Tuple[int, int], int] = {}
-    faces, corners = [], []
+    faces, corners, darts = [], [], []
     for start in ((ci, s) for ci in range(len(pd)) for s in range(4)):
         if start in region_of:
             continue
         r = len(faces)
-        edges, xs = [], []
+        edges, xs, ds = [], [], []
         dart = start
         while dart not in region_of:
             region_of[dart] = r
             edges.append(pd[dart[0]][dart[1]])
+            ds.append(dart)
             y, t = other_end(dart)
             xs.append(y)
             dart = (y, (t - 1) % 4)
         faces.append(edges)
         corners.append(np.array(xs))
+        darts.append(np.array(ds))
 
     segments = np.array(sorted(where))
     index = {e: k for k, e in enumerate(segments.tolist())}
@@ -104,8 +111,9 @@ def region_graph(diagram: Diagram) -> RegionGraph:
     label = np.array([(a[1] + b[1]) % 2 for a, b in ends])
     at_ref = np.array([int(a[0] == 0 or b[0] == 0) for a, b in ends])
     boundary = [np.array([index[e] for e in edges]) for edges in faces]
-    return RegionGraph(len(faces), segments, edge_index, label, boundary, corners,
-                       0, diagram.crossings[0][3], at_ref)
+    color = None if colors is None else np.array([colors[e] for e in segments.tolist()])
+    return RegionGraph(len(faces), segments, edge_index, label, boundary, corners, darts,
+                       0, diagram.crossings[0][3], at_ref, color)
 
 
 def least_rotation(seq) -> tuple:
@@ -176,8 +184,9 @@ if __name__ == "__main__":
         # 3_1 after one crossing-increasing R2 (spherogram backtrack, seed 0)
         "3_1+R2": ([(1, 7, 2, 6), (7, 3, 8, 2), (3, 1, 4, 10), (9, 5, 10, 4), (8, 5, 9, 6)],
                    [2, 2, 2, 3, 3, 4, 4], 0, 1, 1),
-        # 3_1 after an R2 and an R1 (backtrack): the kink pokes into the tip of
-        # the 0-0 bigon, making a triangle with labels 0, 0, 1 that is not R3
+        # 3_1 after two R1 (backtrack), one kink inside the other's loop: the
+        # inner kink pokes into the tip of a 0-0 bigon, making a triangle with
+        # labels 0, 0, 1 that is not R3
         "3_1+R1": ([(1, 9, 2, 8), (9, 3, 10, 2), (7, 1, 8, 10), (6, 4, 7, 3), (5, 5, 6, 4)],
                    [1, 2, 2, 3, 3, 3, 6], 1, 0, 1),
         # KnotInfo's 8_19: minimal and non-alternating, with one R3 triangle
@@ -195,6 +204,14 @@ if __name__ == "__main__":
         # every segment sits between the two regions whose boundaries contain it
         for k, (r, s) in enumerate(G.edge_index.T):
             assert k in G.boundary[r] and k in G.boundary[s]
+        # each boundary segment leaves from its dart, and arrives at its corner
+        for b, x, ds in zip(G.boundary, G.corners, G.darts):
+            assert [pd[X][s] for X, s in ds] == G.segments[b].tolist(), name
+            assert np.array_equal(np.roll(ds[:, 0], -1), x), name
+        # colors per PD edge go on the segments, in the same order
+        colors = {e: (7 * e) % 5 for x in pd for e in x}
+        assert [colors[e] for e in G.segments.tolist()] == region_graph(D, colors).color.tolist()
+        assert G.color is None
         # parity: #labels 1 has the parity of the number of sides
         assert all(G.label[b].sum() % 2 == len(b) % 2 for b in G.boundary), name
         assert (len(r1_sites(G)), len(r2_sites(G)), len(r3_sites(G))) == (n1, n2, n3), name
