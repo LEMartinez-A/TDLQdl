@@ -3,9 +3,9 @@
 # On Windows with the Microsoft Store Python, install into a venv
 # (.venv/) instead: snappy pulls in jedi, whose paths exceed MAX_PATH there.
 
-# quandle.py, parabolic.py
+# quandle.py, regions.py, moves.py, untangle.py, parabolic.py
 numpy
-# check_knotinfo.py (validation against KnotInfo and spherogram)
+# check_knotinfo.py, check_moves.py, baseline.py (KnotInfo and spherogram)
 sympy
 snappy
 database_knotinfo
