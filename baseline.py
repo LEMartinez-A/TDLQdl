@@ -96,20 +96,8 @@ def one_tangle(name, c, pd, D, base, tag, args, p, t, Q):
             all(m.kind in ("R1-", "R2-", "R3") for m in T.untangle),
         "record: untangle gives back the minimal diagram and coloring":
             replay(T.end, T.untangle, T.end_colors, Q) == (pd, colors),
-        "S1/S2: never below the crossing number": min(len(S1.pd), len(S2.pd)) >= c,
-        "S1/S2: S2 at most S1": len(S2.pd) <= len(S1.pd),
-        "S1/S2: no R1 or R2 site left": removal(S1.pd) is None and removal(S2.pd) is None,
-        "S1/S2: moves replay to the result":
-            all(replay(T.end, S.moves, T.end_colors, Q) == (S.pd, S.colors) for S in (S1, S2)),
-        "S1/S2: colorings carried over": all(is_coloring(S.pd, S.colors, Q) for S in (S1, S2)),
-        "invariants: tangled, S1 and S2 same as minimal":
-            all(invariants(Diagram.from_pd(P)) == base for P in (T.end, S1.pd, S2.pd)),
+        **simplify_checks(T.end, T.end_colors, c, base, S1, S2, Q),
     }
-    if S2.status == "certified":
-        L = spherogram.Link(S2.pd)
-        results["certificate: spherogram finds no R1 or R2 site"] = not has_reidemeister_I_or_II(L)
-        results["certificate: spherogram level removes nothing"] = \
-            sph_crossings(S2.pd, "level") == len(S2.pd)
     rec = {
         "name": name, "crossing_number": c, "seed": tag, "steps": args.steps,
         "p1": args.p1, "p2": args.p2, "quandle": [p, t],
@@ -117,6 +105,35 @@ def one_tangle(name, c, pd, D, base, tag, args, p, t, Q):
         "tangled": {"pd": T.end, "colors": color_rows(T.end_colors)},
         "tangle": [move_row(m) for m in T.moves],
         "untangle": [move_row(m) for m in T.untangle],
+        **simplified_rows(S1, S2, sph),
+    }
+    return rec, results
+
+
+def simplify_checks(end, end_colors, c, base, S1, S2, Q) -> dict:
+    """{check: passed} for S1 and S2 run on the tangled diagram end of a knot
+    with crossing number c and check_moves.invariants base."""
+    results = {
+        "S1/S2: never below the crossing number": min(len(S1.pd), len(S2.pd)) >= c,
+        "S1/S2: S2 at most S1": len(S2.pd) <= len(S1.pd),
+        "S1/S2: no R1 or R2 site left": removal(S1.pd) is None and removal(S2.pd) is None,
+        "S1/S2: moves replay to the result":
+            all(replay(end, S.moves, end_colors, Q) == (S.pd, S.colors) for S in (S1, S2)),
+        "S1/S2: colorings carried over": all(is_coloring(S.pd, S.colors, Q) for S in (S1, S2)),
+        "invariants: tangled, S1 and S2 same as minimal":
+            all(invariants(Diagram.from_pd(P)) == base for P in (end, S1.pd, S2.pd)),
+    }
+    if S2.status == "certified":
+        L = spherogram.Link(S2.pd)
+        results["certificate: spherogram finds no R1 or R2 site"] = not has_reidemeister_I_or_II(L)
+        results["certificate: spherogram level removes nothing"] = \
+            sph_crossings(S2.pd, "level") == len(S2.pd)
+    return results
+
+
+def simplified_rows(S1, S2, sph) -> dict:
+    """The S1, S2 and spherogram fields of a JSON record."""
+    return {
         "S1": {"pd": S1.pd, "colors": color_rows(S1.colors),
                "moves": [move_row(m) for m in S1.moves], "status": S1.status},
         "S2": {"pd": S2.pd, "colors": color_rows(S2.colors),
@@ -124,7 +141,6 @@ def one_tangle(name, c, pd, D, base, tag, args, p, t, Q):
                "r3_states": S2.r3_states, "largest_search": S2.largest_search},
         "spherogram": sph,
     }
-    return rec, results
 
 
 def run(args) -> int:
@@ -267,11 +283,15 @@ def show(args) -> int:
 def describe(r, path) -> None:
     moves = lambda rows: [Move(*row) for row in rows]
     c, end = r["crossing_number"], [tuple(x) for x in r["tangled"]["pd"]]
-    print(f"{r['name']} ({c} crossings), tangle {r['seed']}, {r['steps']} steps, from {path}")
-    print(f"  tangle:   {' '.join(str(m) for m in moves(r['tangle']))}")
-    print(f"            crossings {' '.join(map(str, profile(r['minimal']['pd'], moves(r['tangle']))))}")
-    print(f"  untangle: {' '.join(str(m) for m in moves(r['untangle']))}")
-    print(f"            crossings {' '.join(map(str, profile(end, moves(r['untangle']))))}")
+    # records loaded by advisor_data.py come without the moves that tangled them
+    recorded = r["tangle"] is not None
+    how = f"{r['steps']} steps" if recorded else f"{len(end)} crossings, no recorded tangle"
+    print(f"{r['name']} ({c} crossings), tangle {r['seed']}, {how}, from {path}")
+    if recorded:
+        print(f"  tangle:   {' '.join(str(m) for m in moves(r['tangle']))}")
+        print(f"            crossings {' '.join(map(str, profile(r['minimal']['pd'], moves(r['tangle']))))}")
+        print(f"  untangle: {' '.join(str(m) for m in moves(r['untangle']))}")
+        print(f"            crossings {' '.join(map(str, profile(end, moves(r['untangle']))))}")
     for s in ("S1", "S2"):
         S = r[s]
         extra = (f", R3 searches visited {S['r3_states']} diagrams, largest {S['largest_search']}"
