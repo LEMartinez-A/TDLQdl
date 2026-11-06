@@ -22,6 +22,9 @@ undo(pd, move, new) gives the R1-, R2- or R3 that takes the result of an R1+,
 R2+ or R3 back to pd exactly, so tangling a diagram with random moves also
 records how to untangle it.
 
+successors(pd, max_crossings) gives every legal move with its result at once,
+building the region graph a single time, for searches (exact_bfs.py).
+
 The empty PD [] is the crossingless unknot. R1- can reach it, and R1+ (with a
 sign only) leaves it.
 
@@ -44,7 +47,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from quandle import Diagram, Quandle
-from regions import region_graph, r1_sites, r2_sites, r3_sites
+from regions import RegionGraph, region_graph, r1_sites, r2_sites, r3_sites
 
 PD = List[Tuple[int, int, int, int]]
 Coloring = Dict[int, int]
@@ -72,7 +75,11 @@ def legal_moves(pd: PD) -> List[Move]:
     """Every move the diagram admits, removing ones first."""
     if not pd:
         return [Move("R1+", sign=1), Move("R1+", sign=-1)]
-    G = region_graph(Diagram.from_pd(pd))
+    return _legal(region_graph(Diagram.from_pd(pd)))
+
+
+def _legal(G: RegionGraph) -> List[Move]:
+    """legal_moves, read off the region graph of a diagram with crossings."""
     moves = ([Move("R1-", r) for r in r1_sites(G)] + [Move("R2-", r) for r in r2_sites(G)]
              + [Move("R3", r) for r in r3_sites(G)])
     for r, b in enumerate(G.boundary):
@@ -326,31 +333,58 @@ def apply(pd: PD, move: Move, colors: Optional[Coloring] = None,
         raise ValueError(f"{move}: region {move.region} is not an {move.kind} site")
     if move.kind in REMOVING:
         return _delete(pd, sorted(set(G.corners[move.region].tolist())), colors)
-
-    signs = [x[3] for x in D.crossings]
-    where = _where(pd)
-    darts = [tuple(int(v) for v in dart) for dart in G.darts[move.region]]
-    top = max(max(x) for x in pd)
-    if move.kind == "R3":
-        new, inherit = _slide(pd, signs, where, darts), {}
-        # the triangle's sides change color; everything else keeps its own
-        stale = set(G.segments[G.boundary[move.region]].tolist())
-    elif move.kind in ADDING:
-        k = len(darts)
+    if move.kind in ADDING:
+        k = len(G.darts[move.region])
         if not (0 <= move.i < k and (move.kind == "R1+" or (0 <= move.j < k and move.i != move.j))):
             raise ValueError(f"{move}: region {move.region} has sides 0..{k - 1}")
-        if move.kind == "R1+":
-            new, inherit = _add_kink(pd, signs, where, darts[move.i], move.sign, top)
-        else:
-            new, inherit = _add_bigon(pd, signs, where, darts[move.i], darts[move.j], top)
-        stale = set()
-    else:
+    elif move.kind != "R3":
         raise ValueError(f"unknown move {move.kind}")
+
+    new, inherit, stale = _result(pd, D, G, [x[3] for x in D.crossings], _where(pd), move)
     if colors is None:
         return new, None
     known = {e: k for e, k in colors.items() if e not in stale}
     known.update({e: colors[f] for e, f in inherit.items()})
     return new, _complete(new, [x[3] for x in Diagram.from_pd(new).crossings], known, quandle)
+
+
+def _result(pd: PD, D: Diagram, G: RegionGraph, signs, where, move: Move):
+    """
+    The core of apply, for a move already known to apply to the diagram D of
+    pd, with region graph G, crossing signs and _where(pd): the new PD code,
+    the new edges whose color comes from an old edge {new: old}, and the old
+    edges whose color goes stale. R1- and R2- return no color information, as
+    _delete carries colorings itself.
+    """
+    if move.kind in REMOVING:
+        return _delete(pd, sorted(set(G.corners[move.region].tolist())), None)[0], None, None
+    darts = [tuple(int(v) for v in dart) for dart in G.darts[move.region]]
+    top = max(max(x) for x in pd)
+    if move.kind == "R3":
+        # the triangle's sides change color; everything else keeps its own
+        return _slide(pd, signs, where, darts), {}, set(G.segments[G.boundary[move.region]].tolist())
+    if move.kind == "R1+":
+        new, inherit = _add_kink(pd, signs, where, darts[move.i], move.sign, top)
+    else:
+        new, inherit = _add_bigon(pd, signs, where, darts[move.i], darts[move.j], top)
+    return new, inherit, set()
+
+
+def successors(pd: PD, max_crossings: Optional[int] = None) -> List[Tuple[Move, PD]]:
+    """
+    Every legal move with the PD code it gives, [(move, apply(pd, move)[0])]
+    in legal_moves order, leaving out the moves whose result would have more
+    than max_crossings crossings. The region graph is built once, not once per
+    move as apply does, which is what makes breadth-first searches affordable.
+    """
+    pd = [tuple(int(e) for e in x) for x in pd]
+    fits = lambda m: max_crossings is None or len(pd) + CROSSING_CHANGE[m.kind] <= max_crossings
+    if not pd:
+        return [(m, apply(pd, m)[0]) for m in legal_moves(pd) if fits(m)]
+    D = Diagram.from_pd(pd)
+    G = region_graph(D)
+    signs, where = [x[3] for x in D.crossings], _where(pd)
+    return [(m, _result(pd, D, G, signs, where, m)[0]) for m in _legal(G) if fits(m)]
 
 
 def undo(pd: PD, move: Move, new: PD) -> Move:
@@ -460,6 +494,12 @@ if __name__ == "__main__":
                 assert apply(new, undo(pd, m, new), carried, quandles["Z/3"]) == (pd, c), (name, m)
         counts = tuple(len(results[k]) for k in ("R1-", "R2-", "R3", "R1+", "R2+"))
         assert counts == expected, (name, counts)
+        # successors gives the same results as apply, move by move, and its cap
+        # leaves out exactly the moves that would go over it
+        everything = successors(pd)
+        assert everything == [(m, apply(pd, m)[0]) for m in moves], name
+        for cap in (n - 1, n, n + 1):
+            assert successors(pd, cap) == [(m, q) for m, q in everything if len(q) <= cap], (name, cap)
         print(f"{name:7s} {len(moves):3d} moves, distinct results R1-/R2-/R3/R1+/R2+: "
               f"{'/'.join(map(str, counts))}; colorings carried over: "
               f"{', '.join(f'{len(c)} for {q}' for q, c in colorings.items())}")
@@ -471,6 +511,7 @@ if __name__ == "__main__":
     for m in legal_moves([]):
         new = apply([], m)[0]
         assert Diagram.from_pd(new).crossings[0][3] == m.sign and apply(new, undo([], m, new))[0] == []
+    assert successors([]) == [(m, apply([], m)[0]) for m in legal_moves([])] and successors([], 0) == []
 
     # the tangled trefoils simplify back to the trefoil's diagram
     def simplify(pd):
