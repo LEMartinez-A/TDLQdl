@@ -128,9 +128,19 @@ def canonical(pd: PD) -> tuple:
     crossing's outgoing under-edge and sort the tuples; keep the least.
     Reversing the knot turns (a, b, c, d) into (c, d, a, b).
     """
+    return canonical_numbering(pd)[0]
+
+
+def canonical_numbering(pd: PD) -> Tuple[tuple, Dict[int, int]]:
+    """
+    canonical(pd), and the numbering {edge label: number} that gives it. Two
+    PD codes with the same key are the same diagram, and edges with the same
+    number correspond under an isomorphism, which may reverse the knot's
+    orientation.
+    """
     if not pd:
-        return ()
-    best = None
+        return (), {}
+    best, best_number = None, None
     for rev in (False, True):
         P = [tuple(x[2:]) + tuple(x[:2]) if rev else tuple(x) for x in pd]
         where = _where(P)
@@ -145,8 +155,19 @@ def canonical(pd: PD) -> tuple:
                 s = (t + 2) % 4
             key = tuple(sorted(tuple(number[e] for e in x) for x in P))
             if best is None or key < best:
-                best = key
-    return best
+                best, best_number = key, number
+    return best, best_number
+
+
+def edge_map(source: PD, target: PD) -> Optional[Dict[int, int]]:
+    """{edge of source: edge of target} for an isomorphism between two PD codes
+    of the same diagram (up to relabeling and orientation), or None when they
+    are different diagrams. With symmetries, one isomorphism among several."""
+    (k1, n1), (k2, n2) = canonical_numbering(source), canonical_numbering(target)
+    if k1 != k2:
+        return None
+    back = {v: e for e, v in n2.items()}
+    return {e: back[v] for e, v in n1.items()}
 
 
 # --------------------------------------------------------------------------
@@ -503,6 +524,25 @@ if __name__ == "__main__":
         print(f"{name:7s} {len(moves):3d} moves, distinct results R1-/R2-/R3/R1+/R2+: "
               f"{'/'.join(map(str, counts))}; colorings carried over: "
               f"{', '.join(f'{len(c)} for {q}' for q, c in colorings.items())}")
+
+    # edge_map: an isomorphism onto a relabeled, shuffled and maybe reversed copy
+    import random
+    rng = random.Random(0)
+    flip = lambda P: {(c, d, a, b) for a, b, c, d in P}
+    for name, (pd, _) in cases.items():
+        for _ in range(5):
+            edges = sorted({e for x in pd for e in x})
+            new = dict(zip(edges, rng.sample(range(100), len(edges))))
+            other = [tuple(new[e] for e in x) for x in pd]
+            if rng.random() < .5:
+                other = list(flip(other))
+            rng.shuffle(other)
+            m = edge_map(pd, other)
+            image = {tuple(m[e] for e in x) for x in pd}
+            assert m is not None and image in (set(other), flip(other)), name
+            assert sorted(m.values()) == sorted({e for x in other for e in x}), name
+    assert edge_map(cases["3_1"][0], cases["4_1"][0]) is None
+    assert edge_map([], []) == {}
 
     # the kink unwinds to the crossingless unknot, and the unknot winds back up
     kink = cases["kink"][0]
