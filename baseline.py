@@ -112,7 +112,9 @@ def one_tangle(name, c, pd, D, base, tag, args, p, t, Q):
 
 def simplify_checks(end, end_colors, c, base, S1, S2, Q) -> dict:
     """{check: passed} for S1 and S2 run on the tangled diagram end of a knot
-    with crossing number c and check_moves.invariants base."""
+    with crossing number c and check_moves.invariants base. The crossingless
+    unknot [] has no Diagram, so it counts with the invariants of a kink."""
+    inv = lambda P: invariants(Diagram.from_pd(P or [(1, 1, 2, 2)]))
     results = {
         "S1/S2: never below the crossing number": min(len(S1.pd), len(S2.pd)) >= c,
         "S1/S2: S2 at most S1": len(S2.pd) <= len(S1.pd),
@@ -121,9 +123,9 @@ def simplify_checks(end, end_colors, c, base, S1, S2, Q) -> dict:
             all(replay(end, S.moves, end_colors, Q) == (S.pd, S.colors) for S in (S1, S2)),
         "S1/S2: colorings carried over": all(is_coloring(S.pd, S.colors, Q) for S in (S1, S2)),
         "invariants: tangled, S1 and S2 same as minimal":
-            all(invariants(Diagram.from_pd(P)) == base for P in (end, S1.pd, S2.pd)),
+            all(inv(P) == base for P in (end, S1.pd, S2.pd)),
     }
-    if S2.status == "certified":
+    if S2.status == "certified" and S2.pd:
         L = spherogram.Link(S2.pd)
         results["certificate: spherogram finds no R1 or R2 site"] = not has_reidemeister_I_or_II(L)
         results["certificate: spherogram level removes nothing"] = \

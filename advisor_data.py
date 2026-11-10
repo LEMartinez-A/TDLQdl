@@ -27,7 +27,8 @@ record it:
      (check_moves.random_coloring), seeded by f"{seed}:{source}:{index}";
   3. runs S1, S2 and spherogram's level and global, as baseline.py does;
   4. identifies the knot. It is the KnotInfo knot whose minimal diagram, or
-     its mirror, is S2's or global's result up to relabeling
+     a mirror of it (reflected, or with every crossing switched), is S2's or
+     global's result up to relabeling
      (moves.canonical). Failing that, it is the only KnotInfo knot with as
      many crossings as the smaller result and the same
      check_moves.invariants, with unknown chirality;
@@ -59,7 +60,7 @@ import spherogram
 from database_knotinfo import link_list
 
 from quandle import Diagram, Quandle
-from regions import region_graph
+from regions import region_graph, switch_crossings
 from moves import canonical, segment_coloring
 from untangle import simplify_r12, simplify_r3
 from check_moves import random_coloring, invariants
@@ -71,6 +72,13 @@ DATA = "datasets/practice_ucan/cleaned_dataset.json"
 def mirror(pd):
     """The reflected mirror, (a, b, c, d) -> (a, d, c, b)."""
     return [(a, d, c, b) for a, b, c, d in pd]
+
+
+def switched(pd):
+    """The mirror in the same projection, every crossing switched
+    (regions.switch_crossings). It is a different diagram from the reflected
+    mirror unless the projection is symmetric."""
+    return switch_crossings(Diagram.from_pd(pd)).pd
 
 
 class KnotInfo:
@@ -88,19 +96,37 @@ class KnotInfo:
     def crossing_number(self, name) -> int:
         return int(self.knots[name]["crossing_number"])
 
+    def determinant(self, name) -> int:
+        return int(self.knots[name]["determinant"])
+
+    def alternating(self, name) -> bool:
+        return self.knots[name]["alternating"] == "Y"
+
+    def amphichiral(self, name) -> bool:
+        """KnotInfo's symmetry_type is fully, positive or negative amphicheiral."""
+        return "amphicheiral" in self.knots[name]["symmetry_type"]
+
     def of_size(self, n):
         return [name for name in self.knots if self.crossing_number(name) == n]
 
+    def variants(self, name) -> dict:
+        """{canonical diagram: mirrored} for KnotInfo's diagram of the knot and
+        its two mirrors, reflected and switched. An amphichiral diagram that is
+        its own mirror stays unmirrored."""
+        K = self.pd(name)
+        table = {}
+        for P, mirrored in ((K, False), (mirror(K), True), (switched(K), True)):
+            table.setdefault(canonical(P), mirrored)
+        return table
+
     def by_diagram(self, P):
-        """(name, mirrored) when P is KnotInfo's diagram of a knot or its mirror."""
+        """(name, mirrored) when P is KnotInfo's diagram of a knot or a mirror."""
         n = len(P)
         if n not in self.diagrams:
             table = {}
             for name in self.of_size(n):
-                K = self.pd(name)
-                # an amphichiral diagram is its own mirror: keep it unmirrored
-                table.setdefault(canonical(K), (name, False))
-                table.setdefault(canonical(mirror(K)), (name, True))
+                for key, mirrored in self.variants(name).items():
+                    table.setdefault(key, (name, mirrored))
             self.diagrams[n] = table
         return self.diagrams[n].get(canonical(P))
 
