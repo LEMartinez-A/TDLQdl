@@ -344,13 +344,13 @@ def check_labels(g: Graph, lab: Labels) -> Dict[str, bool]:
     """{check: passed} for the graph and labels, on every state and move."""
     n, L, d, dm, b, c = g.n, g.level, lab.d, lab.dm, lab.b, lab.c_star
     goal = lambda u: L[u] == c
-    nbrs = [set(a) for a in g.adj]
 
     def reverses_as_expected(u):
         """A move u -> v lacks a reverse only when it is an R2- whose two
         strands become one segment. (Such a move can still have one: another
         R2+ elsewhere may give the same diagram.)"""
-        lacking = [x for x, v in enumerate(g.adj[u]) if u not in nbrs[v]]
+        # u in adj[v] scans a short array; a set per state took ~340 MB at 468 000 states
+        lacking = [x for x, v in enumerate(g.adj[u]) if u not in g.adj[v]]
         if not lacking:
             return True
         pd, moves = g.pd(u), g.moves(u)
