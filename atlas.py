@@ -164,8 +164,7 @@ def analyze(name, cap, g, out, args, lower=None):
         record({"example B: in the atlas, and it has to climb":
                 i is not None and X.classify(g.level[i], lab.dm[i], lab.b[i]) == "climb"})
 
-    nbrs = [set(a) for a in g.adj]
-    no_reverse = sum(u not in nbrs[v] for u in everyone for v in g.adj[u])
+    no_reverse = sum(u not in g.adj[v] for u in everyone for v in g.adj[u])
 
     _, jpath, spath = paths(args.out, name, cap)
     with gzip.open(jpath, "wt", encoding="utf-8") as f:
