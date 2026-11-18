@@ -13,6 +13,13 @@ over every Reidemeister move that keeps the diagram within a crossing cap:
 bench.py (step 7b) runs them as baselines, and step 8 will reuse them with a
 network's scores.
 
+With monotone=True, bfs and astar use only the moves that don't add
+crossings (R1-, R2- and R3), so they never go above the start and the cap
+doesn't bind. Then they find the fewest moves of a way down that never adds
+a crossing, which is the atlas's dm, and `exhausted` proves that no such
+way exists: the diagram has to climb first, at whatever size. At 20
+crossings a diagram has a few such moves against hundreds that add.
+
 An expansion lists the legal moves of one diagram (moves.legal_moves, those
 that stay within the cap). It is the unit of every budget, for every method:
 a search stops before expanding more than `budget` diagrams.
@@ -71,13 +78,19 @@ def lower_bound(c: int, c_star: int) -> int:
     return -(-(c - c_star) // 2)
 
 
-def _context(pd: PD, cap: int):
-    """(pd, what _result needs, the legal moves within the cap)."""
+def _context(pd: PD, cap: int, monotone: bool = False):
+    """(pd, what _result needs, the legal moves within the cap, only those
+    that don't add crossings when monotone)."""
     if not pd:
+        if monotone:
+            return pd, None, []
         return pd, None, [m for m in (Move("R1+", sign=1), Move("R1+", sign=-1)) if cap >= 1]
     D = Diagram.from_pd(pd)
     G = region_graph(D)
-    moves = [m for m in _legal(G) if len(pd) + CROSSING_CHANGE[m.kind] <= cap]
+    if monotone:
+        moves = [m for m in _legal(G) if CROSSING_CHANGE[m.kind] <= 0]
+    else:
+        moves = [m for m in _legal(G) if len(pd) + CROSSING_CHANGE[m.kind] <= cap]
     return pd, (D, G, [x[3] for x in D.crossings], _where(pd)), moves
 
 
@@ -95,14 +108,14 @@ class _Tree:
     moves that reached them, and the contexts of the last few, so that the
     children of a parent can be applied without rebuilding its region graph."""
 
-    def __init__(self, start: PD, cap: int, keep: int = 256):
+    def __init__(self, start: PD, cap: int, monotone: bool = False, keep: int = 256):
         self.pds, self.parent, self.via, self.g = [start], [-1], [None], [0]
-        self.cap, self.keep, self.cache = cap, keep, OrderedDict()
+        self.cap, self.monotone, self.keep, self.cache = cap, monotone, keep, OrderedDict()
 
     def context(self, i: int):
         ctx = self.cache.get(i)
         if ctx is None:
-            ctx = self.cache[i] = _context(self.pds[i], self.cap)
+            ctx = self.cache[i] = _context(self.pds[i], self.cap, self.monotone)
             if len(self.cache) > self.keep:
                 self.cache.popitem(last=False)
         else:
@@ -130,13 +143,14 @@ def _start(pd: PD) -> PD:
 
 
 def astar(pd: PD, c_star: int, cap: int, budget: int,
-          h: Callable[[int, int], int] = lower_bound) -> Found:
-    """A* over the moves within cap, expanding at most budget diagrams."""
+          h: Callable[[int, int], int] = lower_bound, monotone: bool = False) -> Found:
+    """A* over the moves within cap, or only those that don't add crossings
+    when monotone, expanding at most budget diagrams."""
     t0 = time.perf_counter()
     start = _start(pd)
     if len(start) == c_star:
         return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
-    tree = _Tree(start, cap)
+    tree = _Tree(start, cap, monotone)
     closed = {canonical(start)}
     heap: List[int] = []
     payload = array("q")             # per child generated: parent << 16 | index of the move
@@ -174,14 +188,15 @@ def astar(pd: PD, c_star: int, cap: int, budget: int,
     return Found("exhausted", [], expansions, generated, None, time.perf_counter() - t0)
 
 
-def bfs(pd: PD, c_star: int, cap: int, budget: int) -> Found:
-    """Breadth-first search over the moves within cap, expanding at most
-    budget diagrams. The goal is tested when a move is generated."""
+def bfs(pd: PD, c_star: int, cap: int, budget: int, monotone: bool = False) -> Found:
+    """Breadth-first search over the moves within cap, or only those that
+    don't add crossings when monotone, expanding at most budget diagrams.
+    The goal is tested when a move is generated."""
     t0 = time.perf_counter()
     start = _start(pd)
     if len(start) == c_star:
         return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
-    tree = _Tree(start, cap)
+    tree = _Tree(start, cap, monotone)
     closed = {canonical(start)}
     queue: deque = deque()
     expansions = generated = 0
@@ -243,6 +258,7 @@ def random_walk(pd: PD, c_star: int, cap: int, budget: int, rng: random.Random) 
 # --------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    from collections import Counter
     import exact_bfs as X
     from untangle import replay
 
@@ -261,9 +277,17 @@ if __name__ == "__main__":
             sizes.append(len(pd))
         return sizes
 
-    # first, cheaply: B has no R1, R2 or R3 site, so within its own 7 crossings nothing moves
-    for F in (astar(B, 6, 7, 1000), bfs(B, 6, 7, 1000), random_walk(B, 6, 7, 1000, random.Random(0))):
+    DOWN = {"R1-", "R2-", "R3"}
+    A = [(7, 4, 8, 3), (4, 7, 5, 1), (5, 3, 6, 2), (8, 1, 2, 6)]  # example A: 3_1, an R3 before any removal
+
+    # first, cheaply: B has no R1, R2 or R3 site, so within its own 7 crossings nothing moves,
+    # and without adding crossings nothing does at any cap
+    for F in (astar(B, 6, 7, 1000), bfs(B, 6, 7, 1000), random_walk(B, 6, 7, 1000, random.Random(0)),
+              astar(B, 6, 20, 1000, monotone=True), bfs(B, 6, 20, 1000, monotone=True)):
         assert F.status == "exhausted" and F.expansions == 1, F.status
+    for F in (astar(A, 3, 4, 1000, monotone=True), bfs(A, 3, 4, 1000, monotone=True)):
+        assert F.status == "solved" and [m.kind for m in F.moves][0] == "R3" and len(F.moves) == 2, F
+        assert F.peak == 4 and len(replay(A, F.moves)[0]) == 3, F
 
     for name, start in MINIMAL.items():
         cap, t = CAPS[name], time.time()
@@ -273,6 +297,8 @@ if __name__ == "__main__":
         states = [i for i in range(g.n) if lab.d[i] > 0]
         states = sorted(random.Random(name).sample(states, min(150, len(states))))
         stats = {"A*": [0, 0], "BFS": [0, 0]}
+        goals = set(lab.goals)
+        mono = Counter()
         for i in states:
             pd = g.pd(i)
             # within the cap a search can't expand more diagrams than the atlas holds
@@ -287,6 +313,23 @@ if __name__ == "__main__":
                 assert F.expansions >= len(F.moves), where
                 stats[what][0] += F.expansions
                 stats[what][1] += F.generated
+            # without adding crossings: exactly dm moves, or exhausted where dm is None
+            for what, F in (("A* mono", astar(pd, c, cap, g.n, monotone=True)),
+                            ("BFS mono", bfs(pd, c, cap, g.n, monotone=True))):
+                where = (name, i, what)
+                if lab.dm[i] is None:
+                    assert F.status == "exhausted", (where, F.status)
+                    mono["exhausted"] += 1
+                    continue
+                assert F.status == "solved" and len(F.moves) == lab.dm[i], \
+                    (where, F.status, len(F.moves), lab.dm[i])
+                assert all(m.kind in DOWN for m in F.moves), where
+                sizes = profile(pd, F.moves)
+                assert F.peak == max(sizes) == len(pd), where
+                end = replay(pd, F.moves)[0]
+                assert len(end) == c and g.index.get(X.key_of(end)) in goals, where
+                mono["solved"] += 1
+                mono["with R3"] += any(m.kind == "R3" for m in F.moves)
             # the random walk replays, and the same seed gives the same walk
             W = random_walk(pd, c, cap, 50, random.Random(f"{name}:{i}"))
             V = random_walk(pd, c, cap, 50, random.Random(f"{name}:{i}"))
@@ -302,6 +345,8 @@ if __name__ == "__main__":
         print(f"{name} cap {cap}: {g.n} diagrams; on {len(states)} of them A* and BFS find "
               f"exactly d moves, peak >= b; mean expansions A* {stats['A*'][0] / len(states):.1f}, "
               f"BFS {stats['BFS'][0] / len(states):.1f}; {time.time() - t:.1f}s")
+        print(f"  without adding crossings (A* and BFS): exactly dm moves {mono['solved']} times "
+              f"({mono['with R3']} through an R3), exhausted where dm is None {mono['exhausted']} times")
         if name == "6_2":
             i = g.index[X.key_of(B)]
             assert lab.d[i] == 4 and lab.b[i] == 8
