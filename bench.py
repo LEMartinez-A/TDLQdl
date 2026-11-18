@@ -65,6 +65,9 @@ lists the legal moves of one diagram):
                  report only where they end
   random         search.random_walk, one expansion per step
   BFS, A*        search.bfs / search.astar, h = ceil((c - c*) / 2)
+  A*mono         search.astar with monotone=True: only R1-, R2- and R3, so
+                 it never goes above the start; it takes exactly dm moves,
+                 and when it is exhausted no way down avoids climbing
 Each runs once with --budget (default 1000) expansions; solved within a
 smaller budget B means solved with at most B expansions, which is the same
 thing since none of them orders its work by the budget.
@@ -73,16 +76,20 @@ Checks on every result (exit code 1 on any failure):
   path     it replays from the start with the coloring (moves.apply) to the
            end it reports, the coloring is still a coloring, the peak it
            reports is the most crossings on it, random, BFS and A* stay
-           within the cap and S1 and S2 never above the start;
+           within the cap and S1, S2 and A*mono never above the start;
   end      never below c*, with the knot's invariants (check_moves), solved
            exactly when it is at c*;
   exact    a solved path takes at least d moves and goes at least as high as
-           b; A* and BFS take exactly d; where dm is None, S1, S2 and level
-           don't reach c*; A* and BFS are never exhausted;
+           b; A* and BFS take exactly d, and A*mono exactly dm; A*mono is
+           exhausted only where dm is None, and there S1, S2, level and
+           A*mono don't reach c*; A* and BFS are never exhausted;
   upper    A* and BFS take at most the recorded moves, when the recorded path
-           fits the cap (a tangle's untangle never adds crossings);
-  search   A* and BFS solve with the same number of moves; they expand at
-           least one diagram per move, and the random walk exactly one.
+           fits the cap (a tangle's untangle never adds crossings); where the
+           recorded path never adds crossings, A*mono is never exhausted and
+           takes at most its moves;
+  search   A* and BFS solve with the same number of moves; they and A*mono
+           expand at least one diagram per move, and the random walk exactly
+           one.
 
 Needs the venv (see requirements.txt). Run from TDLQdl/:
     .venv/Scripts/python -B bench.py --build
@@ -124,9 +131,10 @@ SHARES = (("train", .8), ("val", .9), ("test", 1.0))
 RESISTANT = ("12a_192", "12a_282", "12n_287", "13a_3037", "13n_3590", "13a_942", "13n_2379")
 FORCED_SEEDS = {f"0:{k}:0" for k in RESISTANT}        # seed 0, 10 steps, as in step 5
 RANK = {"exact": 0, "upper": 1, "none": 2}
-METHODS = ("S1", "S2", "level", "global", "random", "BFS", "A*")
-WITH_PATH = ("S1", "S2", "random", "BFS", "A*")
-SEARCHES = ("BFS", "A*")
+MONO = "A*mono"
+METHODS = ("S1", "S2", "level", "global", "random", "BFS", "A*", MONO)
+WITH_PATH = ("S1", "S2", "random", "BFS", "A*", MONO)
+SEARCHES = ("BFS", "A*")                              # the searches that may climb, exactly d
 BUDGETS = (10, 100, 1000)
 INCOMPLETE = 3
 DOWN = {"R1-", "R2-", "R3"}
@@ -142,16 +150,18 @@ R_REPLAY = "path: replays with its coloring to the end it reports"
 R_COLOR = "path: the coloring carried along is a coloring"
 R_PEAK = "path: the peak it reports is the most crossings on it"
 R_CAP = "path: random, BFS and A* stay within the cap"
-R_MONO = "path: S1 and S2 never go above the start"
+R_MONO = "path: S1, S2 and A*mono never go above the start"
 R_FLOOR = "end: never below the crossing number"
 R_INV = "end: the knot's invariants"
 R_SOLVED = "end: solved exactly when at the crossing number"
 X_LEN = "exact: a solved path takes at least d moves"
 X_PEAK = "exact: a solved path goes at least as high as b"
 X_OPT = "exact: A* and BFS take exactly d moves"
-X_DM = "exact: where dm is None, S1, S2 and level don't reach c*"
+X_DM = "exact: where dm is None, S1, S2, level and A*mono don't reach c*"
 X_EXH = "exact: A* and BFS are never exhausted"
+X_MONO = "exact: A*mono takes exactly dm moves, and is exhausted only where dm is None"
 U_OPT = "upper: A* and BFS take at most the recorded moves, when they fit the cap"
+U_MONO = "upper: where the recorded path never adds crossings, A*mono is never exhausted and takes at most its moves"
 S_SAME = "search: A* and BFS solve with the same number of moves"
 S_EXP = "search: at least one expansion per move, exactly one for random"
 
@@ -555,7 +565,8 @@ def evaluate(p: dict, args, bases: dict):
                      "moves": None}
     runs = {"random": lambda: search.random_walk(pd, c, cap, args.budget, random.Random(tag + ":random")),
             "BFS": lambda: search.bfs(pd, c, cap, args.budget),
-            "A*": lambda: search.astar(pd, c, cap, args.budget)}
+            "A*": lambda: search.astar(pd, c, cap, args.budget),
+            MONO: lambda: search.astar(pd, c, cap, args.budget, monotone=True)}
     for m, go in runs.items():
         F = go()
         solved = F.status == "solved"
@@ -593,7 +604,7 @@ def check(p: dict, res: dict, ctx: dict) -> Dict[str, bool]:
             record(R_REPLAY, len(P) == r["end"] and len(sizes) - 1 == r["length"])
             record(R_COLOR, is_coloring(P, C, Q))
             record(R_PEAK, max(sizes) == r["peak"])
-            if m in ("S1", "S2"):
+            if m in ("S1", "S2", MONO):
                 record(R_MONO, max(sizes) == len(pd))
             else:
                 record(R_CAP, max(sizes) <= cap)
@@ -614,13 +625,19 @@ def check(p: dict, res: dict, ctx: dict) -> Dict[str, bool]:
         record(X_PEAK, all(r["peak"] >= lab["b"] for r in solved))
         record(X_OPT, all(res[m]["length"] == lab["d"] for m in SEARCHES if res[m]["solved"]))
         if lab["dm"] is None:
-            record(X_DM, not any(res[m]["solved"] for m in ("S1", "S2", "level")))
+            record(X_DM, not any(res[m]["solved"] for m in ("S1", "S2", "level", MONO)))
         record(X_EXH, all(res[m]["status"] != "exhausted" for m in SEARCHES))
+        r = res[MONO]
+        record(X_MONO, r["length"] == lab["dm"] if r["solved"]
+               else r["status"] != "exhausted" or lab["dm"] is None)
     if lab["kind"] == "upper" and lab["peak"] <= cap:
         record(U_OPT, all(res[m]["length"] <= lab["upper"] for m in SEARCHES if res[m]["solved"]))
+    if lab["kind"] == "upper" and all(row[0] in DOWN for row in lab["path"]):
+        r = res[MONO]
+        record(U_MONO, r["status"] != "exhausted" and (not r["solved"] or r["length"] <= lab["upper"]))
     if all(res[m]["solved"] for m in SEARCHES):
         record(S_SAME, res["BFS"]["length"] == res["A*"]["length"])
-    record(S_EXP, all(res[m]["expansions"] >= res[m]["length"] for m in SEARCHES if res[m]["solved"])
+    record(S_EXP, all(res[m]["expansions"] >= res[m]["length"] for m in SEARCHES + (MONO,) if res[m]["solved"])
            and (not res["random"]["solved"] or res["random"]["expansions"] == res["random"]["length"]))
     return out
 
@@ -717,7 +734,8 @@ def summary(args) -> int:
           f"random with the full budget, level and global without one, BFS and A* by budget.")
     head = (f"{'':{width}s}{'n':>5s} {'S1':>6s}{'S2':>6s}{'level':>6s}{'global':>7s}{'random':>7s} |"
             + "".join(f"{'BFS@' + str(b):>9s}" for b in budgets) + " |"
-            + "".join(f"{'A*@' + str(b):>9s}" for b in budgets))
+            + "".join(f"{'A*@' + str(b):>9s}" for b in budgets) + " |"
+            + "".join(f"{'mono@' + str(b):>10s}" for b in budgets))
     print(head)
     for name in names + ["all"]:
         xs = rows if name == "all" else fams[name]
@@ -728,6 +746,8 @@ def summary(args) -> int:
         line += f"{pct(xs, lambda r: solved_within(r['results']['random'], budget)):>7s} |"
         line += "".join(f"{pct(xs, lambda r, b=b: solved_within(r['results']['BFS'], b)):>9s}" for b in budgets)
         line += " |" + "".join(f"{pct(xs, lambda r, b=b: solved_within(r['results']['A*'], b)):>9s}"
+                               for b in budgets)
+        line += " |" + "".join(f"{pct(xs, lambda r, b=b: solved_within(r['results'][MONO], b)):>10s}"
                                for b in budgets)
         print(line)
 
@@ -766,19 +786,39 @@ def summary(args) -> int:
 
     solved_by = lambda r, ms: [m for m in ms if r["results"][m]["solved"]]
     nobody = [r for r in rows if not solved_by(r, METHODS)]
-    only_search = [r for r in rows if solved_by(r, SEARCHES) and not solved_by(r, ("S1", "S2", "level"))]
+    only_search = [r for r in rows if solved_by(r, SEARCHES + (MONO,)) and not solved_by(r, ("S1", "S2", "level"))]
     s2_stuck_astar = [r for r in rows if not r["results"]["S2"]["solved"] and r["results"]["A*"]["solved"]]
+    s2_stuck_mono = [r for r in rows if not r["results"]["S2"]["solved"] and r["results"][MONO]["solved"]]
+    mono_only = [r for r in rows if r["results"][MONO]["solved"] and not r["results"]["A*"]["solved"]]
+    astar_only = [r for r in rows if r["results"]["A*"]["solved"] and not r["results"][MONO]["solved"]]
+    exhausted = Counter(r["family"] for r in rows if r["results"][MONO]["status"] == "exhausted")
     shorter = [(r["label"]["upper"] - r["results"]["A*"]["length"], r) for r in rows
                if r["label"]["kind"] == "upper" and r["results"]["A*"]["solved"]
                and r["results"]["A*"]["length"] < r["label"]["upper"]]
     upper_solved = sum(r["label"]["kind"] == "upper" and r["results"]["A*"]["solved"] for r in rows)
     print(f"\n  solved by no method: {len(nobody)}"
           + "".join(f"\n    {r['id']} ({r['crossings']} crossings, c* {r['c_star']})" for r in nobody[:args.examples]))
-    print(f"  solved by BFS or A* but not by S1, S2 or level: {len(only_search)}"
+    print(f"  solved by BFS, A* or A*mono but not by S1, S2 or level: {len(only_search)}"
           + "".join(f"\n    {r['id']} ({r['crossings']} crossings, c* {r['c_star']}, A* "
-                    f"{r['results']['A*']['length']} moves, peak {r['results']['A*']['peak']})"
+                    f"{r['results']['A*']['length']} moves, peak {r['results']['A*']['peak']}; A*mono "
+                    f"{r['results'][MONO]['length']} moves)"
                     for r in only_search[:args.examples]))
-    print(f"  S2 stuck but A* solves: {len(s2_stuck_astar)}")
+    print(f"  S2 stuck but A* solves: {len(s2_stuck_astar)}; but A*mono solves: {len(s2_stuck_mono)}")
+    print(f"  A*mono solves and A* doesn't: {len(mono_only)}; A* solves and A*mono doesn't: {len(astar_only)}"
+          + "".join(f"\n    {r['id']} ({r['crossings']} crossings, c* {r['c_star']}, A*mono "
+                    f"{r['results'][MONO]['length']} moves, {r['results'][MONO]['expansions']} expansions)"
+                    for r in mono_only[:args.examples]))
+    print(f"  A*mono exhausted, a proof that no way down avoids climbing: {sum(exhausted.values())}"
+          + "".join(f"\n    {f}: {exhausted[f]}" for f in sorted(exhausted, key=family_order)))
+    cost = {}
+    for m in ("A*", MONO):
+        xs = [r["results"][m] for r in rows]
+        secs = sorted(x["seconds"] for x in xs)
+        cost[m] = (sum(x["generated"] for x in xs) / max(1, sum(x["expansions"] for x in xs)),
+                   secs[len(secs) // 2])
+    # the median: a machine short of memory can stretch one search a hundredfold
+    print(f"  moves listed per expansion: A* {cost['A*'][0]:.1f}, A*mono {cost[MONO][0]:.1f}; "
+          f"median seconds per problem: A* {cost['A*'][1]:.2f}, A*mono {cost[MONO][1]:.2f}")
     if shorter:
         gaps = [g for g, _ in shorter]
         print(f"  A* below the recorded path (an upper bound, not a distance): {len(shorter)} of the "
@@ -944,22 +984,39 @@ def self_test(args) -> int:
         expect(bool(many) and not solved_within(many[0]["results"]["A*"], 10)
                and solved_within(many[0]["results"]["A*"], 200),
                "summary: solved within a budget counts the expansions")
+        b_rows = [r for r in rows if b_atlas and r["id"] == b_atlas[0]["id"]]
+        expect(len(b_rows) == 1 and b_rows[0]["results"][MONO]["status"] == "exhausted"
+               and b_rows[0]["results"]["A*"]["solved"],
+               "run: A*mono is exhausted on example B, which has to climb, and A* solves it")
+        tangle = next((r for r in rows if r["source"] == "tangles" and r["results"][MONO]["solved"]), None)
+        expect(tangle is not None, "run: A*mono solves some tangle")
 
         # corruptions, each caught by its check
         evals = {json.loads(line)["id"]: json.loads(line) for line in open(d("bench", "eval.jsonl"))}
-        target = next(p for p in evals.values() if p["label"]["kind"] == "exact" and p["label"]["d"] >= 2)
+        target = next(p for p in evals.values() if p["label"]["kind"] == "exact" and p["label"]["d"] >= 2
+                      and p["label"]["dm"] is not None)
         res, ctx = evaluate(target, bargs, {})
         expect(all(check(target, res, ctx).values()), "check: the target passes as it is")
 
-        def caught(change, name, what):
-            r2, p2 = json.loads(json.dumps(res)), json.loads(json.dumps(target))
+        def caught(change, name, what, p0=target, r0=res, c0=ctx):
+            r2, p2 = json.loads(json.dumps(r0)), json.loads(json.dumps(p0))
             change(r2, p2)
-            expect(check(p2, r2, ctx).get(name) is False, f"check catches {what}")
+            expect(check(p2, r2, c0).get(name) is False, f"check catches {what}")
 
         caught(lambda r, p: r["A*"]["moves"].pop(), R_REPLAY, "a path missing its last move")
         caught(lambda r, p: p["label"].update(d=p["label"]["d"] + 1), X_OPT, "a d larger than A*'s length")
         caught(lambda r, p: p.update(c_star=p["c_star"] + 1), R_FLOOR, "an end below the crossing number")
         caught(lambda r, p: r["A*"].update(peak=r["A*"]["peak"] + 1), R_PEAK, "a wrong peak")
+        caught(lambda r, p: p["label"].update(dm=p["label"]["dm"] + 1), X_MONO, "a dm larger than A*mono's length")
+        if tangle is not None:
+            tp = evals[tangle["id"]]
+            tres, tctx = evaluate(tp, bargs, {})
+            expect(all(check(tp, tres, tctx).values()), "check: the tangle passes as it is")
+            caught(lambda r, p: p["label"].update(upper=r[MONO]["length"] - 1), U_MONO,
+                   "a recorded path shorter than A*mono's", tp, tres, tctx)
+            caught(lambda r, p: r[MONO].update(status="exhausted", solved=False, end=None, length=None,
+                                                moves=None),
+                   U_MONO, "A*mono exhausted where the recorded path only goes down", tp, tres, tctx)
 
     print(f"\n{'all self-test checks passed' if not failures else f'{len(failures)} SELF-TEST CHECKS FAILED'}"
           f" ({time.time() - t0:.0f}s)")
