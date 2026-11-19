@@ -21,17 +21,22 @@ crossing cap, and a label of one of three kinds:
   source    files                                    label   cap
   atlas     data/atlas/<knot>_cap<N>.jsonl.gz, the   exact   the atlas's N
             largest N with a passed summary
-  tangles   data/*.jsonl, data/steps30/*.jsonl       upper   crossings + slack
-            (baseline.py)
+  tangles   data/*.jsonl, data/steps20/*.jsonl,      upper   crossings + slack
+            data/steps30/*.jsonl (baseline.py)
+  climbs    data/climbs/climbs_*.jsonl (climb.py)    upper   crossings + slack
+                                                     or none
   advisor   data/advisor/*.jsonl (advisor_data.py)   none    crossings + slack
   traces    data/traces/**/*.jsonl (trace_data.py)   upper   crossings + slack
                                                      if complete, else none
 
 An exact label holds d, dm, b, the class and the optimal first moves of the
 atlas (exact_bfs.py), all of the capped problem; an upper one holds the
-recorded path, its length and the most crossings on it. The slack (default
-2) is a declared limit on climbing: every method that may add crossings stays
-within the cap. States already at c* are left out.
+recorded path, its length and the most crossings on it. A climb's label
+also holds its proof that dm is None (climb.py), its class, b where it is
+exact, b_min, and d_within, the fewest moves within a smaller cap where A*
+found them. The slack (default 2) is a declared limit on climbing: every
+method that may add crossings stays within the cap. States already at c* are
+left out.
 
 Each knot gets the quandle trace_data.coloring_quandle picks, one that colors
 it non-constantly (none for the unknot and knots with Alexander polynomial 1).
@@ -39,7 +44,9 @@ The coloring isn't stored: coloring(problem) draws it, seeded by the id.
 
 There is one problem per diagram, compared up to relabeling and orientation
 (moves.canonical). When several sources give the same diagram, the exact
-label wins, then the upper one; the ids it absorbs are in `also`.
+label wins, then the upper one, then a climb's; the ids it absorbs are in
+`also`. A climb that is also a tangle, which goes down without climbing, or
+an atlas state with dm, or with another class or b, contradicts its proof.
 
 Splits (`split`):
   novel   whole knots that are never trained on: 5_2, an atlas knot whose
@@ -47,13 +54,14 @@ Splits (`split`):
           knots, by a fixed hash of the name; 0_1, 3_1, 4_1, 5_1 and 6_2
           never are
   train, val, test  the other knots, 80/10/10 by a fixed hash of the
-          problem's group: its tangle, trace or advisor record, or, in the
-          atlas, which has no trajectories, the diagram itself
-  forced into test: example B, the 7 tangles global can't solve (step 5),
-          and the advisor's 30, which have no label
+          problem's group: its tangle, trace or advisor record, the root
+          tangle of a climb, or, in the atlas, which has no trajectories, the
+          diagram itself
+  forced into test: example B, the 7 tangles global can't solve (step 5)
+          and the climbs from them, and the advisor's 30, which have no label
 --build checks that each knot is novel as a whole or not at all, that each
-group is in one split, that each diagram is one problem, and that the forced
-ones are in test; and reports how many states along the recorded paths of
+group is in one split, that each diagram is one problem, that the forced
+ones are in test, and that no climb contradicts another label; and reports how many states along the recorded paths of
 training problems are problems of another split (heldout_keys gives step 8
 the set to skip).
 
@@ -83,10 +91,13 @@ Checks on every result (exit code 1 on any failure):
            b; A* and BFS take exactly d, and A*mono exactly dm; A*mono is
            exhausted only where dm is None, and there S1, S2, level and
            A*mono don't reach c*; A* and BFS are never exhausted;
-  upper    A* and BFS take at most the recorded moves, when the recorded path
-           fits the cap (a tangle's untangle never adds crossings); where the
-           recorded path never adds crossings, A*mono is never exhausted and
-           takes at most its moves;
+  upper    A* and BFS take at most the recorded moves and are never
+           exhausted, when the recorded path fits the cap (a tangle's untangle
+           never adds crossings); where the recorded path never adds
+           crossings, A*mono is never exhausted and takes at most its moves;
+  climb    where dm is proved None, S1, S2, level and A*mono don't reach c*,
+           a solved path goes at least as high as b_min, and one within the
+           cap of d_within takes at least its moves;
   search   A* and BFS solve with the same number of moves; they and A*mono
            expand at least one diagram per move, and the random walk exactly
            one.
@@ -131,6 +142,7 @@ SHARES = (("train", .8), ("val", .9), ("test", 1.0))
 RESISTANT = ("12a_192", "12a_282", "12n_287", "13a_3037", "13n_3590", "13a_942", "13n_2379")
 FORCED_SEEDS = {f"0:{k}:0" for k in RESISTANT}        # seed 0, 10 steps, as in step 5
 RANK = {"exact": 0, "upper": 1, "none": 2}
+CLIMB_CLASSES = ("climb", "plateau", "plateau-or-climb")
 MONO = "A*mono"
 METHODS = ("S1", "S2", "level", "global", "random", "BFS", "A*", MONO)
 WITH_PATH = ("S1", "S2", "random", "BFS", "A*", MONO)
@@ -145,6 +157,7 @@ P_GROUP = "splits: each group is in one split"
 P_UNIQUE = "splits: each diagram is one problem"
 P_FORCED = "splits: the forced problems are in test"
 P_ATLAS = "atlas: a stored PD code is its own canonical key"
+P_CLIMB = "climbs: no climb is a tangle, or an atlas state of another class or b"
 # the checks of a result
 R_REPLAY = "path: replays with its coloring to the end it reports"
 R_COLOR = "path: the coloring carried along is a coloring"
@@ -161,7 +174,11 @@ X_DM = "exact: where dm is None, S1, S2, level and A*mono don't reach c*"
 X_EXH = "exact: A* and BFS are never exhausted"
 X_MONO = "exact: A*mono takes exactly dm moves, and is exhausted only where dm is None"
 U_OPT = "upper: A* and BFS take at most the recorded moves, when they fit the cap"
+U_EXH = "upper: A* and BFS are never exhausted when the recorded path fits the cap"
 U_MONO = "upper: where the recorded path never adds crossings, A*mono is never exhausted and takes at most its moves"
+C_DM = "climb: where dm is proved None, S1, S2, level and A*mono don't reach c*"
+C_PEAK = "climb: a solved path goes at least as high as b_min"
+C_DCAP = "climb: a solved path within the cap of d_within takes at least its moves"
 S_SAME = "search: A* and BFS solve with the same number of moves"
 S_EXP = "search: at least one expansion per move, exactly one for random"
 
@@ -294,6 +311,50 @@ def trace_problems(files, slack):
                                       "method": r.get("method")})
 
 
+def climb_problems(files, slack):
+    """The diagrams climb.py proved to climb, grouped with their root tangle,
+    so a walk is in one split, and forced into test with it."""
+    for path in files:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                root = r["root"]
+                forced = root["steps"] == 10 and root["seed"] in FORCED_SEEDS
+                for x in r["candidates"]:
+                    pd = to_pd(x["pd"])
+                    label = {**x["label"], "dm": None, "proof": x["proof"], "class": x["class"],
+                             "b": x["b"], "b_min": x["b_min"]}
+                    p = problem(x["id"], "climbs", path, root["name"], None, root["crossing_number"], pd,
+                                len(pd) + slack, label,
+                                {"S2_end": x["S2"][0], "proof": x["proof"], "class": x["class"],
+                                 "step": x["step"], "cycle": x["cycle"], "root": root["id"]}, forced)
+                    p["group"] = root["id"]
+                    yield p
+
+
+def proved_climb(p: dict) -> bool:
+    return p["label"].get("proof") is not None
+
+
+def goes_down(p: dict) -> bool:
+    """A recorded path that never adds crossings: dm is not None."""
+    return p["label"]["kind"] == "upper" and all(row[0] in DOWN for row in p["label"]["path"])
+
+
+def clash(p: dict, q: dict) -> bool:
+    """Two labels of one diagram that contradict each other: a proof that it
+    must climb, and a recorded way down without climbing."""
+    return (proved_climb(p) and goes_down(q)) or (proved_climb(q) and goes_down(p))
+
+
+def climb_agrees(q: dict, row: dict) -> bool:
+    """A climb q that is an atlas state agrees with the state's exact labels."""
+    lab = q["label"]
+    return (row["dm"] is None and row["b"] >= lab["b_min"] and (lab["b"] is None or lab["b"] == row["b"])
+            and (lab["proof"] != "certificate" or row["class"] == "climb")
+            and (lab["class"] != "plateau" or row["class"] == "plateau"))
+
+
 # --------------------------------------------------------------------------
 # --build
 # --------------------------------------------------------------------------
@@ -340,21 +401,26 @@ def build(args) -> int:
     tangles = sorted(f for g in args.tangles for f in glob.glob(g))
     traces = sorted(f for g in args.traces for f in glob.glob(g, recursive=True))
     advisor = sorted(f for g in args.advisor for f in glob.glob(g))
+    climbs = sorted(f for g in args.climbs for f in glob.glob(g))
     others = (list(tangle_problems(tangles, args.slack)) + list(trace_problems(traces, args.slack))
-              + list(advisor_problems(advisor, args.slack)))
+              + list(advisor_problems(advisor, args.slack)) + list(climb_problems(climbs, args.slack)))
     survivors: Dict[bytes, dict] = {}
+    clashes = 0
+    rank = lambda p: (RANK[p["label"]["kind"]], not proved_climb(p))
     for p in others:
         k = diagram_key(p["pd"])
         q = survivors.get(k)
         if q is None:
             survivors[k] = p
             continue
-        keep, drop = (p, q) if RANK[p["label"]["kind"]] < RANK[q["label"]["kind"]] else (q, p)
+        clashes += clash(p, q)
+        keep, drop = (p, q) if rank(p) < rank(q) else (q, p)
         keep["also"] += [drop["id"]] + drop["also"]
         keep["forced"] |= drop["forced"]
         survivors[k] = keep
-    print(f"read {len(others)} problems from {len(tangles)} tangle, {len(traces)} trace and "
-          f"{len(advisor)} advisor files ({len(survivors)} distinct diagrams), {time.time() - t0:.0f}s")
+    print(f"read {len(others)} problems from {len(tangles)} tangle, {len(traces)} trace, "
+          f"{len(advisor)} advisor and {len(climbs)} climb files ({len(survivors)} distinct diagrams, "
+          f"{clashes} climbs contradicted), {time.time() - t0:.0f}s")
 
     checks = ProblemChecks()
     counts = Counter()
@@ -384,6 +450,8 @@ def build(args) -> int:
                                 {"S2_end": r["S2"][0] if r["S2"] else None}, key == b_key)
                     q = survivors.pop(key, None)
                     if q is not None:
+                        if proved_climb(q) and not climb_agrees(q, r):
+                            clashes += 1
                         p["also"] = [q["id"]] + q["also"]
                         p["forced"] |= q["forced"]
                         absorbed_by_atlas += 1 + len(q["also"])
@@ -395,10 +463,18 @@ def build(args) -> int:
                     if p["split"] != "train":
                         heldout.add(key)
             print(f"  atlas {knot} cap {cap}: {checks.n - n_before} problems, {time.time() - t:.0f}s")
+        # a climb within an atlas's cap that isn't one of its states needs more than the cap
+        caps = {knot: cap for knot, cap, _, _ in atlases}
+        clashes += sum(proved_climb(p) and p["crossings"] <= caps.get(p["knot"], -1)
+                       and p["label"]["b"] is not None and p["label"]["b"] <= caps[p["knot"]]
+                       for p in survivors.values())
         train_paths = []
+        # a group holding a forced problem goes to test whole: a climb of a walk can absorb a
+        # forced one of another walk (the 10- and 20-step tangles of 12n_287 stop at the same diagram)
+        forced_groups = {p["group"] for p in survivors.values() if p["forced"]}
         for key, p in survivors.items():
             p["quandle"] = quandle_of(p["knot"])
-            p["split"] = split_of(p["knot"], p["group"], p["forced"])
+            p["split"] = split_of(p["knot"], p["group"], p["forced"] or p["group"] in forced_groups)
             out.write(json.dumps(p) + "\n")
             checks.add(p, X.key_of(to_pd(p["pd"])))
             counts[(p["source"], p["split"])] += 1
@@ -418,12 +494,12 @@ def build(args) -> int:
             hit += X.key_of(P) in heldout
         leaked_states += hit
         leaked_problems += hit > 0
-    results = {**checks.results(), P_ATLAS: atlas_sample_ok}
+    results = {**checks.results(), P_ATLAS: atlas_sample_ok, P_CLIMB: clashes == 0}
 
     print(f"\nwrote {checks.n} problems to {path}, {time.time() - t0:.0f}s")
     splits = ("train", "val", "test", "novel")
     print(f"  {'source':10s}" + "".join(f"{s:>9s}" for s in splits))
-    for source in ("atlas", "tangles", "traces", "advisor"):
+    for source in ("atlas", "tangles", "climbs", "traces", "advisor"):
         if any(counts[(source, s)] for s in splits):
             print(f"  {source:10s}" + "".join(f"{counts[(source, s)]:9d}" for s in splits))
     novel_knots = sorted({k for k, v in checks.novel_by_knot.items() if True in v})
@@ -437,7 +513,7 @@ def build(args) -> int:
         print(f"  {what:60s} {'ok' if ok else 'FAILED'}")
     summary = {"problems": checks.n, "counts": {f"{a}/{b}": n for (a, b), n in sorted(counts.items())},
                "atlases": [{"knot": k, "cap": c, "file": f.replace(os.sep, "/")} for k, c, _, f in atlases],
-               "files": {"tangles": tangles, "traces": traces, "advisor": advisor},
+               "files": {"tangles": tangles, "traces": traces, "advisor": advisor, "climbs": climbs},
                "slack": args.slack, "novel_knots": len(novel_knots), "absorbed_by_atlas": absorbed_by_atlas,
                "leaked_states": leaked_states, "leaked_paths": leaked_problems,
                "checks": results, "passed": all(results.values()), "seconds": round(time.time() - t0)}
@@ -467,6 +543,8 @@ def stratum(p: dict) -> str:
         return f"atlas {p['knot']} {p['label']['class']} c={p['crossings']}"
     if p["source"] == "tangles":
         return f"tangles {info['steps']} steps c*={bucket(p['c_star'])} S2 {'ok' if s2 == p['c_star'] else 'stuck'}"
+    if p["source"] == "climbs":
+        return f"climbs {info['class']} c*={bucket(p['c_star'])}"
     return f"{p['source']} {p['knot']}"
 
 
@@ -477,6 +555,8 @@ def family(p: dict) -> str:
     if p["source"] == "tangles":
         s2 = p["info"].get("S2_end")
         return f"tangles {p['info']['steps']} steps, S2 {'ok' if s2 == p['c_star'] else 'stuck'}"
+    if p["source"] == "climbs":
+        return f"climbs {p['info']['class']}"
     return p["source"]
 
 
@@ -492,8 +572,8 @@ def make_eval(args) -> int:
         if allowed is not None and p["split"] not in allowed:
             continue
         s = stratum(p)
-        k = args.per_atlas if p["source"] == "atlas" else args.per_tangles if p["source"] == "tangles" \
-            else 10 ** 9
+        k = {"atlas": args.per_atlas, "tangles": args.per_tangles,
+             "climbs": args.per_climbs}.get(p["source"], 10 ** 9)
         item = (-unit(f"eval:{p['id']}"), p["id"], p)
         h = heaps[s]
         if len(h) < k:
@@ -632,6 +712,13 @@ def check(p: dict, res: dict, ctx: dict) -> Dict[str, bool]:
                else r["status"] != "exhausted" or lab["dm"] is None)
     if lab["kind"] == "upper" and lab["peak"] <= cap:
         record(U_OPT, all(res[m]["length"] <= lab["upper"] for m in SEARCHES if res[m]["solved"]))
+        record(U_EXH, all(res[m]["status"] != "exhausted" for m in SEARCHES))
+    if lab.get("proof") is not None:
+        record(C_DM, not any(res[m]["solved"] for m in ("S1", "S2", "level", MONO)))
+        record(C_PEAK, all(r["peak"] >= lab["b_min"] for r in solved))
+        if lab.get("d_within"):
+            dw = lab["d_within"]
+            record(C_DCAP, all(r["length"] >= dw["moves"] for r in solved if r["peak"] <= dw["cap"]))
     if lab["kind"] == "upper" and all(row[0] in DOWN for row in lab["path"]):
         r = res[MONO]
         record(U_MONO, r["status"] != "exhausted" and (not r["solved"] or r["length"] <= lab["upper"]))
@@ -658,12 +745,10 @@ def run(args) -> int:
         mine = [json.loads(line) for x, line in enumerate(f) if x % n == k]
     out = shard_path(args)
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    done = set()
-    if os.path.exists(out):
-        with open(out, encoding="utf-8") as f:
-            done = {json.loads(line)["id"] for line in f}
+    # done in any shard: a rebuilt sample with new problems runs only those
+    done = {r["id"] for r in load_results(args)}
     todo = [p for p in mine if p["id"] not in done]
-    print(f"shard {k}/{n}: {len(mine)} problems, {len(done)} done before, {len(todo)} to go")
+    print(f"shard {k}/{n}: {len(mine)} problems, {len(mine) - len(todo)} done before, {len(todo)} to go")
     bases, failed, ran = {}, Counter(), 0
     with open(out, "a", encoding="utf-8") as f:
         for p in todo:
@@ -711,8 +796,8 @@ def load_results(args) -> list:
 
 def family_order(name: str):
     parts = name.split()
-    rank = {"atlas": 0, "tangles": 1, "traces": 2, "advisor": 3}.get(parts[0], 4)
-    cls = {"monotone": 0, "plateau": 1, "climb": 2}
+    rank = {"atlas": 0, "tangles": 1, "climbs": 2, "traces": 3, "advisor": 4}.get(parts[0], 5)
+    cls = {"monotone": 0, "plateau": 1, "climb": 2, "plateau-or-climb": 3}
     return (rank, parts[1] if len(parts) > 1 else "", cls.get(parts[-1], 0), name)
 
 
@@ -810,6 +895,28 @@ def summary(args) -> int:
                     for r in mono_only[:args.examples]))
     print(f"  A*mono exhausted, a proof that no way down avoids climbing: {sum(exhausted.values())}"
           + "".join(f"\n    {f}: {exhausted[f]}" for f in sorted(exhausted, key=family_order)))
+    climbs = [r for r in rows if r["label"].get("proof") is not None]
+    if climbs:
+        exact = [r for r in climbs if r["label"]["b"] is not None]
+        high = [r for r in climbs if r["label"]["b_min"] >= r["crossings"] + 2]
+        within = [r for r in climbs if r["results"]["A*"]["solved"]
+                  and r["results"]["A*"]["peak"] <= (r["label"]["b"] or 10 ** 9)]
+        print(f"  climbs (dm proved None): {len(climbs)}; b exact in {len(exact)}, b >= c + 2 in {len(high)}; "
+              f"A* solves {sum(r['results']['A*']['solved'] for r in climbs)}, {len(within)} of them no higher "
+              f"than b; global solves {sum(r['results']['global']['solved'] for r in climbs)}")
+    # kind (b) of step 7d: a way down without climbing is known, and A*mono doesn't find one
+    kind_b = defaultdict(list)
+    for r in rows:
+        if r["source"] == "tangles":
+            kind_b[r["family"]].append(r)
+    if kind_b:
+        print("  tangles (a way down without climbing is recorded) that A*mono doesn't solve within the budget:")
+        for f in sorted(kind_b, key=family_order):
+            xs = kind_b[f]
+            miss = [r for r in xs if not r["results"][MONO]["solved"]]
+            sizes = sorted(r["crossings"] for r in miss)
+            print(f"    {f}: {len(miss)} of {len(xs)}"
+                  + (f", {sizes[0]}-{sizes[-1]} crossings, median {sizes[len(sizes) // 2]}" if miss else ""))
     cost = {}
     for m in ("A*", MONO):
         xs = [r["results"][m] for r in rows]
@@ -829,7 +936,7 @@ def summary(args) -> int:
     if os.path.exists(epath):
         with open(epath, encoding="utf-8") as f:
             also = {p["id"]: p["also"] for p in map(json.loads, f)}
-    forced = [r for r in rows if r["forced"] and r["source"] != "advisor"]
+    forced = [r for r in rows if r["forced"] and r["source"] not in ("advisor", "climbs")]
     if forced:
         print("\n  forced into test: example B, the tangles global can't solve, and the advisor's "
               "diagrams that are atlas states (marked *):")
@@ -875,6 +982,7 @@ def self_test(args) -> int:
     import atlas as A
     import baseline as BL
     import trace_data as TD
+    import climb as CL
 
     t0 = time.time()
     failures = []
@@ -941,10 +1049,24 @@ def self_test(args) -> int:
         tdargs = SimpleNamespace(out_root=d("traces"), seed=0, quandle="auto", baselines=False, r3_budget=5000)
         outs = TD.load_files([d("traces_in", "mini", "a.jsonl").replace(os.sep, "/")], tdargs)
         assert all(o.record is not None for o in outs), [o.details for o in outs]
+        # climbs (climb.py) from step 5's 10-step tangle of 9_21, which S2 leaves at 10, and from B
+        pd9 = ki.pd("9_21")
+        D9 = Diagram.from_pd(pd9)
+        root9, ok = BL.one_tangle("9_21", 9, pd9, D9, invariants(D9), "0:9_21:0", targs, 3, -1,
+                                  Quandle.alexander(3, -1))
+        assert all(ok.values()) and len(root9["S2"]["pd"]) == 10
+        os.makedirs(d("roots"))
+        with open(d("roots", "roots_mini.jsonl"), "w") as f:
+            f.write(json.dumps(root9) + "\n" + json.dumps(CL.example_b_root(ki)) + "\n")
+        cargs = SimpleNamespace(roots=[d("roots", "*.jsonl")], out=d("climbs"), atlas=d("atlas"), cycles=3,
+                                up="1,1,2", mono_budget=5000, astar_budget=2000, slack=2, r3_budget=5000,
+                                shard="0/1", time_limit=10 ** 6, seed=0)
+        assert CL.run(cargs) == 0
 
         bargs = SimpleNamespace(**{**vars(args), "out": d("bench"), "atlas": d("atlas"),
                                    "tangles": [d("tangles", "*.jsonl")], "advisor": [d("advisor", "*.jsonl")],
                                    "traces": [d("traces", "**", "*.jsonl")], "key_sample": 1.0,
+                                   "climbs": [d("climbs", "climbs_*.jsonl")], "per_climbs": 3,
                                    "eval_splits": "all", "per_atlas": 3, "per_tangles": 3,
                                    "budget": 200, "shard": "0/1", "time_limit": 10 ** 6})
         print("\n--build")
@@ -971,6 +1093,19 @@ def self_test(args) -> int:
         for p in problems + [dup]:
             pc.add(p, X.key_of(to_pd(p["pd"])))
         expect(not pc.results()[P_UNIQUE], "build check: a relabeled diagram in another split is caught")
+        cps = [p for p in problems if p["source"] == "climbs"]
+        expect(bool(cps) and all(p["group"].startswith(("tangles/roots_mini/", "roots/roots_mini/")) for p in cps),
+               f"build: {len(cps)} climbs, grouped with their root")
+        expect(any(p["source"] == "atlas" and p["knot"] == "6_2" and any(x.startswith("climbs/") for x in p["also"])
+                   for p in problems), "build: a climb from B within 8 crossings is an atlas state, with the exact label")
+        tp = next(p for p in problems if p["source"] == "tangles")
+        expect(bool(cps) and clash(cps[0], tp) and clash(tp, cps[0]) and not clash(tp, tp),
+               "build check: a climb that is also a tangle is a contradiction, either way round")
+        q = {"label": {"proof": "certificate", "class": "climb", "b": 8, "b_min": 8}}
+        row = {"dm": None, "b": 8, "class": "climb"}
+        expect(climb_agrees(q, row) and not climb_agrees(q, {**row, "b": 9})
+               and not climb_agrees(q, {**row, "class": "plateau"}) and not climb_agrees(q, {**row, "dm": 3}),
+               "build check: a climb that is an atlas state must have its dm None, class and b")
 
         print("\n--eval, --run, --summary")
         expect(make_eval(bargs) == 0, "eval: exit 0")
@@ -990,6 +1125,10 @@ def self_test(args) -> int:
                "run: A*mono is exhausted on example B, which has to climb, and A* solves it")
         tangle = next((r for r in rows if r["source"] == "tangles" and r["results"][MONO]["solved"]), None)
         expect(tangle is not None, "run: A*mono solves some tangle")
+        crows = [r for r in rows if r["source"] == "climbs"]
+        expect(bool(crows) and all(C_DM in r["checked"] and C_PEAK in r["checked"] for r in crows)
+               and not any(r["results"][m]["solved"] for r in crows for m in ("S1", "S2", "level", MONO)),
+               f"run: {len(crows)} climbs, which S1, S2, level and A*mono never solve")
 
         # corruptions, each caught by its check
         evals = {json.loads(line)["id"]: json.loads(line) for line in open(d("bench", "eval.jsonl"))}
@@ -1017,6 +1156,21 @@ def self_test(args) -> int:
             caught(lambda r, p: r[MONO].update(status="exhausted", solved=False, end=None, length=None,
                                                 moves=None),
                    U_MONO, "A*mono exhausted where the recorded path only goes down", tp, tres, tctx)
+            caught(lambda r, p: p["label"].update(proof="A*mono", b_min=0), C_DM,
+                   "a proof that dm is None on a tangle A*mono takes down", tp, tres, tctx)
+            caught(lambda r, p: r["A*"].update(status="exhausted", solved=False, end=None, length=None, moves=None),
+                   U_EXH, "A* exhausted where the recorded path fits the cap", tp, tres, tctx)
+        # the smallest climb, with a larger budget, so that A* solves it
+        cp = evals[min(crows, key=lambda r: (r["crossings"], r["id"]))["id"]] if crows else None
+        cres, cctx = evaluate(cp, SimpleNamespace(**{**vars(bargs), "budget": 2000}), {}) if cp else (None, None)
+        expect(cres is not None and cres["A*"]["solved"] and all(check(cp, cres, cctx).values()),
+               "check: A* solves the smallest climb with 2000 expansions, and it passes as it is")
+        if cres is not None and cres["A*"]["solved"]:
+            top = max(cres[m]["peak"] for m in WITH_PATH if cres[m]["solved"])
+            caught(lambda r, p: p["label"].update(b_min=top + 1), C_PEAK,
+                   "a b_min above every path found", cp, cres, cctx)
+            caught(lambda r, p: p["label"].update(d_within={"cap": 99, "moves": 10 ** 6}), C_DCAP,
+                   "a d_within longer than a path within its cap", cp, cres, cctx)
 
     print(f"\n{'all self-test checks passed' if not failures else f'{len(failures)} SELF-TEST CHECKS FAILED'}"
           f" ({time.time() - t0:.0f}s)")
@@ -1034,7 +1188,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--out", default="data/bench")
     ap.add_argument("--atlas", default="data/atlas")
-    ap.add_argument("--tangles", nargs="*", default=["data/*.jsonl", "data/steps30/*.jsonl"])
+    ap.add_argument("--tangles", nargs="*", default=["data/*.jsonl", "data/steps20/*.jsonl",
+                                                    "data/steps30/*.jsonl"])
+    ap.add_argument("--climbs", nargs="*", default=["data/climbs/climbs_*.jsonl"])
     ap.add_argument("--advisor", nargs="*", default=["data/advisor/*.jsonl"])
     ap.add_argument("--traces", nargs="*", default=["data/traces/**/*.jsonl"])
     ap.add_argument("--slack", type=int, default=2, help="crossings over its start a problem may climb, "
@@ -1045,6 +1201,7 @@ def main() -> int:
     ap.add_argument("--eval-splits", default="test,novel", help="splits to sample from, or all")
     ap.add_argument("--per-atlas", type=int, default=30, help="atlas problems per knot, crossings and class")
     ap.add_argument("--per-tangles", type=int, default=15, help="tangles per steps, c* bucket and S2 outcome")
+    ap.add_argument("--per-climbs", type=int, default=15, help="climbs per class and c* bucket")
     ap.add_argument("--budget", type=int, default=1000, help="expansions per method and problem")
     ap.add_argument("--r3-budget", type=int, default=5000, help="most diagrams one R3 search of S2 visits")
     ap.add_argument("--shard", default="0/1", metavar="K/N")
