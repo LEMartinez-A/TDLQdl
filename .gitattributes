@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Data copied byte for byte from its source: never convert line endings
+datasets/gdm_unknotting/*.csv -text
