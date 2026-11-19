@@ -87,7 +87,7 @@ from moves import Move, apply, is_coloring, segment_coloring
 from untangle import tangle, replay, simplify_r12, simplify_r3
 from check_moves import random_coloring, invariants
 from baseline import move_row, sph_crossings
-from trace_data import translate, coloring_quandle, INVERSE
+from trace_data import translate, coloring_quandle, INVERSE, KINK
 import exact_bfs as X
 import search
 
@@ -387,7 +387,7 @@ def check_candidate(cand: dict, root: dict, ctx: dict, args, atlas: Optional[Atl
                 sizes.append(len(E))
             record(L_REPLAY, len(E) == c_star and is_coloring(E, CE, Q) and len(sizes) - 1 == lab["upper"]
                    and max(sizes) == lab["peak"])
-            record(L_INV, invariants(Diagram.from_pd(E)) == base)
+            record(L_INV, invariants(Diagram.from_pd(E or KINK)) == base)    # [] counts as a kink
             record(L_BOUND, lab["peak"] >= b_min and (b is None or lab["peak"] == b))
         cap = atlas.cap(root["name"]) if atlas is not None else None
         if cap is not None and c <= cap:

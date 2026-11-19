@@ -1,0 +1,11 @@
+# ppo_agent.py only: Dranowski et al.'s PPO agent (step 7c), in its own venv,
+# .venv-rl/, apart from .venv/. Tested with Python 3.13: torch 2.15.0+cpu,
+# stable-baselines3 2.7.1, gymnasium 1.2.3, spherogram 2.4.1, numpy 2.5.5.
+#   python -m venv .venv-rl
+#   .venv-rl/Scripts/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   .venv-rl/Scripts/python -m pip install -r requirements-rl.txt
+# Their released models were saved with stable-baselines3 2.7.1 and
+# gymnasium 1.2.3 (torch 2.10, Python 3.12).
+stable-baselines3==2.7.1
+gymnasium==1.2.3
+spherogram
