@@ -10,8 +10,21 @@ over every Reidemeister move that keeps the diagram within a crossing cap:
                  is consistent and A* finds the fewest moves too
     random_walk  a legal move within the cap, uniformly at random, each step
 
-bench.py (step 7b) runs them as baselines, and step 8 will reuse them with a
-network's scores.
+and, guided by a policy (step 8), one score per legal move, read as logits:
+
+    levin        Levin tree search: best first by log g - log pi(path), so
+                 it expands about g / pi(path) diagrams at most before a way
+                 down of g moves; after every q of its expansions it makes
+                 one of its own breadth-first search, exactly `bfs`'s, so it
+                 never takes more than (q + 1) times bfs's expansions
+    beam         beam search: per level the `width` diagrams with the best
+                 log pi(path), optionally re-ranked by a value (an estimate of
+                 the moves left) among 4 * width
+    astar(tie=)  A* as above, with the policy breaking ties of f, before the
+                 deeper-first rule: still the fewest moves
+
+bench.py (step 7b) runs the first ones as baselines, and learn.py (step 8)
+the guided ones, with a network's scores.
 
 With monotone=True, bfs and astar use only the moves that don't add
 crossings (R1-, R2- and R3), so they never go above the start and the cap
@@ -40,9 +53,12 @@ move, since the kind of the move gives the child's crossings.
 Found.status is
     solved     moves holds a way down, applied in order to the start
     budget     the budget ran out first
-    exhausted  bfs and astar: no diagram within the cap was left, so no way
-               down stays within it, which is a proof. random_walk: the
-               diagram it reached has no legal move within the cap
+    exhausted  bfs, astar and levin: no diagram within the cap was left, so
+               no way down stays within it, which is a proof. random_walk:
+               the diagram it reached has no legal move within the cap
+    stuck      beam: no new diagram was left for the beam (not a proof)
+
+levin and beam test for the goal when they generate a move, like bfs.
 
 Run from TDLQdl/ (numpy only), for the self-test against exact atlases:
     python -B search.py
@@ -52,15 +68,24 @@ from __future__ import annotations
 from array import array
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 import heapq
+import math
 import random
 import time
+
+import numpy as np
 
 from quandle import Diagram
 from regions import region_graph
 # successors applies every move at once; the searches need the same pieces one move at a time
 from moves import PD, Move, CROSSING_CHANGE, apply, canonical, _legal, _result, _where
+
+# a policy scores the legal moves of a diagram, higher is better, read as logits:
+# policy(pd, its region graph (None for []), the moves within the cap, depth) -> scores
+Policy = Callable[[PD, object, List[Move], int], Sequence[float]]
+# a value estimates the moves left from each diagram: value(pds) -> estimates
+Value = Callable[[List[PD]], Sequence[float]]
 
 
 @dataclass
@@ -142,10 +167,30 @@ def _start(pd: PD) -> PD:
     return [tuple(int(e) for e in x) for x in pd]
 
 
+def log_softmax(scores) -> np.ndarray:
+    z = np.asarray(scores, dtype=np.float64)
+    if not len(z):
+        return z
+    z = z - z.max()
+    return z - math.log(np.exp(z).sum())
+
+
+def _scores(policy: Policy, tree: "_Tree", i: int, ctx) -> np.ndarray:
+    """The policy's log-probabilities of the moves of node i."""
+    pd, aux, moves = ctx
+    if not moves:
+        return np.zeros(0)
+    lp = log_softmax(policy(pd, None if aux is None else aux[1], moves, tree.g[i]))
+    assert len(lp) == len(moves), "a policy gives one score per move"
+    return lp
+
+
 def astar(pd: PD, c_star: int, cap: int, budget: int,
-          h: Callable[[int, int], int] = lower_bound, monotone: bool = False) -> Found:
+          h: Callable[[int, int], int] = lower_bound, monotone: bool = False,
+          tie: Optional[Policy] = None) -> Found:
     """A* over the moves within cap, or only those that don't add crossings
-    when monotone, expanding at most budget diagrams."""
+    when monotone, expanding at most budget diagrams. With tie, the policy
+    breaks ties of f (-log pi in steps of 1/16), before deeper first."""
     t0 = time.perf_counter()
     start = _start(pd)
     if len(start) == c_star:
@@ -162,11 +207,15 @@ def astar(pd: PD, c_star: int, cap: int, budget: int,
         expansions += 1
         generated += len(moves)
         g, c0 = tree.g[i] + 1, len(tree.pds[i])
+        if tie is None:
+            rank = [0] * len(moves)
+        else:
+            rank = np.minimum(255, np.floor(-_scores(tie, tree, i, tree.context(i)) * 16)).astype(int).tolist()
         for x, m in enumerate(moves):
             c = c0 + CROSSING_CHANGE[m.kind]
-            # one int per child: f, then deeper first, then fewer crossings, then order
-            heapq.heappush(heap, ((((g + h(c, c_star)) << 8 | (255 - min(g, 255))) << 8 | c) << 32)
-                           | len(payload))
+            # one int per child: f, then the policy's tie, deeper first, fewer crossings, then order
+            heapq.heappush(heap, (((((g + h(c, c_star)) << 8 | rank[x]) << 8 | (255 - min(g, 255))) << 8 | c)
+                                  << 32) | len(payload))
             payload.append(i << 16 | x)
 
     expand(0)
@@ -188,6 +237,46 @@ def astar(pd: PD, c_star: int, cap: int, budget: int,
     return Found("exhausted", [], expansions, generated, None, time.perf_counter() - t0)
 
 
+class _BFS:
+    """Breadth-first search one expansion at a time, for bfs and levin. The
+    goal is tested when a move is generated."""
+
+    def __init__(self, start: PD, c_star: int, cap: int, monotone: bool = False):
+        self.tree = _Tree(start, cap, monotone)
+        self.closed = {canonical(start)}
+        self.queue: deque = deque()
+        self.c_star = c_star
+        self.expansions = self.generated = 0
+        self.ready: Optional[int] = 0        # the node to expand next
+
+    def advance(self) -> bool:
+        """Find the next new diagram to expand; False when none is left."""
+        while self.ready is None and self.queue:
+            p = self.queue.popleft()
+            i, x = p >> 16, p & 0xFFFF
+            m, Q = _child(self.tree.context(i), x)
+            key = canonical(Q)
+            if key in self.closed:
+                continue
+            self.closed.add(key)
+            self.ready = self.tree.add(Q, i, m)
+        return self.ready is not None
+
+    def expand(self) -> Optional[int]:
+        """Expand the ready node: the node of a goal among its children, or None."""
+        i, self.ready = self.ready, None
+        ctx = self.tree.context(i)
+        self.expansions += 1
+        self.generated += len(ctx[2])
+        c0 = len(self.tree.pds[i])
+        for x, m in enumerate(ctx[2]):
+            if c0 + CROSSING_CHANGE[m.kind] == self.c_star:
+                _, Q = _child(ctx, x)
+                return self.tree.add(Q, i, m)
+            self.queue.append(i << 16 | x)
+        return None
+
+
 def bfs(pd: PD, c_star: int, cap: int, budget: int, monotone: bool = False) -> Found:
     """Breadth-first search over the moves within cap, or only those that
     don't add crossings when monotone, expanding at most budget diagrams.
@@ -196,42 +285,159 @@ def bfs(pd: PD, c_star: int, cap: int, budget: int, monotone: bool = False) -> F
     start = _start(pd)
     if len(start) == c_star:
         return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
+    S = _BFS(start, c_star, cap, monotone)
+    goal = S.expand()
+    while goal is None:
+        if not S.advance():
+            return Found("exhausted", [], S.expansions, S.generated, None, time.perf_counter() - t0)
+        if S.expansions >= budget:
+            return Found("budget", [], S.expansions, S.generated, None, time.perf_counter() - t0)
+        goal = S.expand()
+    moves, peak = S.tree.path(goal)
+    return Found("solved", moves, S.expansions, S.generated, peak, time.perf_counter() - t0)
+
+
+def levin(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, q: Optional[int] = 4,
+          monotone: bool = False) -> Found:
+    """
+    Levin tree search over the moves within cap: first the diagram with the
+    least log g - log pi(path), where pi(path) is the product of the policy's
+    probabilities of the moves that reached it; the goal is tested when a
+    move is generated. After every q of its expansions it makes one
+    expansion of its own breadth-first search, exactly bfs's, so if bfs
+    needs B expansions, levin needs at most (q + 1) B (q None: never).
+    Exhausted, when either search has no diagram left, is a proof.
+    """
+    t0 = time.perf_counter()
+    start = _start(pd)
+    if len(start) == c_star:
+        return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
     tree = _Tree(start, cap, monotone)
     closed = {canonical(start)}
-    queue: deque = deque()
-    expansions = generated = 0
+    lp = [0.0]                          # log pi of the path to each node
+    heap: list = []                     # (cost, order, parent, index of the move, log pi)
+    S = _BFS(start, c_star, cap, monotone) if q is not None else None
+    expansions = generated = pushed = 0
+    ready: Optional[int] = 0            # the guided node to expand next
+
+    def done(status, moves=(), peak=None):
+        n = expansions + (S.expansions if S else 0)
+        gen = generated + (S.generated if S else 0)
+        return Found(status, list(moves), n, gen, peak, time.perf_counter() - t0)
 
     def expand(i):
-        """The node of a goal among the children, or None."""
-        nonlocal expansions, generated
+        """The node of a goal among the children of i, or None."""
+        nonlocal expansions, generated, pushed
         ctx = tree.context(i)
         expansions += 1
         generated += len(ctx[2])
-        c0 = len(tree.pds[i])
+        c0, log_g = len(tree.pds[i]), math.log(tree.g[i] + 1)
         for x, m in enumerate(ctx[2]):
             if c0 + CROSSING_CHANGE[m.kind] == c_star:
                 _, Q = _child(ctx, x)
                 return tree.add(Q, i, m)
-            queue.append(i << 16 | x)
+        scores = _scores(policy, tree, i, ctx)
+        for x in range(len(ctx[2])):
+            v = lp[i] + scores[x]
+            heapq.heappush(heap, (log_g - v, pushed, i, x, v))
+            pushed += 1
         return None
 
-    goal = expand(0)
-    while goal is None and queue:
-        p = queue.popleft()
-        i, x = p >> 16, p & 0xFFFF
-        m, Q = _child(tree.context(i), x)
-        key = canonical(Q)
-        if key in closed:
+    def advance():
+        """The next new diagram of the guided search, or None."""
+        while heap:
+            _, _, i, x, v = heapq.heappop(heap)
+            m, Q = _child(tree.context(i), x)
+            key = canonical(Q)
+            if key in closed:
+                continue
+            closed.add(key)
+            lp.append(v)
+            return tree.add(Q, i, m)
+        return None
+
+    while True:
+        n = expansions + (S.expansions if S else 0)
+        if S is not None and n % (q + 1) == q:
+            # the breadth-first search's turn
+            if not S.advance():
+                return done("exhausted")
+            if n >= budget:
+                return done("budget")
+            goal = S.expand()
+            if goal is not None:
+                moves, peak = S.tree.path(goal)
+                return done("solved", moves, peak)
             continue
-        closed.add(key)
-        j = tree.add(Q, i, m)
-        if expansions >= budget:
-            return Found("budget", [], expansions, generated, None, time.perf_counter() - t0)
-        goal = expand(j)
-    if goal is None:
-        return Found("exhausted", [], expansions, generated, None, time.perf_counter() - t0)
-    moves, peak = tree.path(goal)
-    return Found("solved", moves, expansions, generated, peak, time.perf_counter() - t0)
+        if ready is None:
+            ready = advance()
+            if ready is None:
+                return done("exhausted")
+        if n >= budget:
+            return done("budget")
+        i, ready = ready, None
+        goal = expand(i)
+        if goal is not None:
+            moves, peak = tree.path(goal)
+            return done("solved", moves, peak)
+
+
+def beam(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, width: int = 16,
+         value: Optional[Value] = None, monotone: bool = False) -> Found:
+    """
+    Beam search over the moves within cap. Each level expands its diagrams;
+    their children are ranked by log pi(path), and the best `width` new ones
+    (compared up to relabeling with every diagram seen) make the next level.
+    With value, the best 4 * width are applied and the `width` with the least
+    estimate are kept, log pi breaking ties. The goal is tested when a move is
+    generated. When no new diagram is left the status is stuck, which proves
+    nothing.
+    """
+    t0 = time.perf_counter()
+    start = _start(pd)
+    if len(start) == c_star:
+        return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
+    tree = _Tree(start, cap, monotone, keep=max(256, 8 * width))
+    seen = {canonical(start)}
+    lp = {0: 0.0}
+    level = [0]
+    expansions = generated = 0
+    while level:
+        cands = []
+        for i in level:
+            if expansions >= budget:
+                return Found("budget", [], expansions, generated, None, time.perf_counter() - t0)
+            ctx = tree.context(i)
+            expansions += 1
+            generated += len(ctx[2])
+            c0 = len(tree.pds[i])
+            for x, m in enumerate(ctx[2]):
+                if c0 + CROSSING_CHANGE[m.kind] == c_star:
+                    _, Q = _child(ctx, x)
+                    moves, peak = tree.path(tree.add(Q, i, m))
+                    return Found("solved", moves, expansions, generated, peak, time.perf_counter() - t0)
+            scores = _scores(policy, tree, i, ctx)
+            cands += [(-(lp[i] + scores[x]), len(cands), i, x) for x in range(len(ctx[2]))]
+        cands.sort()
+        take = width * (4 if value is not None else 1)
+        nxt = []
+        for neg, _, i, x in cands:
+            m, Q = _child(tree.context(i), x)
+            key = canonical(Q)
+            if key in seen:
+                continue
+            seen.add(key)
+            j = tree.add(Q, i, m)
+            lp[j] = -neg
+            nxt.append(j)
+            if len(nxt) >= take:
+                break
+        if value is not None and len(nxt) > width:
+            v = value([tree.pds[j] for j in nxt])
+            order = sorted(range(len(nxt)), key=lambda y: (v[y], -lp[nxt[y]], y))
+            nxt = [nxt[y] for y in order[:width]]
+        level = nxt
+    return Found("stuck", [], expansions, generated, None, time.perf_counter() - t0)
 
 
 def random_walk(pd: PD, c_star: int, cap: int, budget: int, rng: random.Random) -> Found:
@@ -282,9 +488,13 @@ if __name__ == "__main__":
 
     # first, cheaply: B has no R1, R2 or R3 site, so within its own 7 crossings nothing moves,
     # and without adding crossings nothing does at any cap
+    flat = lambda P, G, moves, depth: [0.0] * len(moves)
     for F in (astar(B, 6, 7, 1000), bfs(B, 6, 7, 1000), random_walk(B, 6, 7, 1000, random.Random(0)),
-              astar(B, 6, 20, 1000, monotone=True), bfs(B, 6, 20, 1000, monotone=True)):
+              astar(B, 6, 20, 1000, monotone=True), bfs(B, 6, 20, 1000, monotone=True),
+              levin(B, 6, 7, 1000, flat), levin(B, 6, 7, 1000, flat, q=None), astar(B, 6, 7, 1000, tie=flat)):
         assert F.status == "exhausted" and F.expansions == 1, F.status
+    F = beam(B, 6, 7, 1000, flat)
+    assert F.status == "stuck" and F.expansions == 1, F.status
     for F in (astar(A, 3, 4, 1000, monotone=True), bfs(A, 3, 4, 1000, monotone=True)):
         assert F.status == "solved" and [m.kind for m in F.moves][0] == "R3" and len(F.moves) == 2, F
         assert F.peak == 4 and len(replay(A, F.moves)[0]) == 3, F
@@ -299,10 +509,25 @@ if __name__ == "__main__":
         stats = {"A*": [0, 0], "BFS": [0, 0]}
         goals = set(lab.goals)
         mono = Counter()
+        guided = Counter()
+        dist = lambda P: lab.d[g.index[X.key_of(P)]]
+
+        def oracle(P, G, moves, depth):
+            """The first optimal move on top, every other far below."""
+            want = dist(P) - 1
+            first = next(x for x, m in enumerate(moves) if dist(apply(P, m)[0]) == want)
+            return [0.0 if x == first else -30.0 for x in range(len(moves))]
+
+        noise = random.Random(name)
+        policies = {"oracle": oracle,
+                    "random": lambda P, G, moves, depth: [noise.random() for _ in moves],
+                    "adversary": lambda P, G, moves, depth: [3.0 * CROSSING_CHANGE[m.kind] for m in moves]}
         for i in states:
             pd = g.pd(i)
             # within the cap a search can't expand more diagrams than the atlas holds
             for what, F in (("A*", astar(pd, c, cap, g.n)), ("BFS", bfs(pd, c, cap, g.n))):
+                if what == "BFS":
+                    bfs_expansions = F.expansions
                 where = (name, i, what)
                 assert F.status == "solved", where
                 assert len(F.moves) == lab.d[i], (where, len(F.moves), lab.d[i])
@@ -339,6 +564,32 @@ if __name__ == "__main__":
                 assert max(profile(pd, W.moves)) == W.peak <= cap, (name, i)
             else:
                 assert W.status == "budget" and W.expansions == 50, (name, i, W.status)
+            # guided (step 8): with the oracle, levin and a beam of one take exactly d moves in d expansions
+            for what, F in (("levin", levin(pd, c, cap, g.n, oracle, q=None)),
+                            ("beam", beam(pd, c, cap, g.n, oracle, width=1))):
+                assert F.status == "solved" and len(F.moves) == lab.d[i] == F.expansions, \
+                    (name, i, what, F.status, len(F.moves), F.expansions, lab.d[i])
+                assert len(replay(pd, F.moves)[0]) == c and max(profile(pd, F.moves)) == F.peak <= cap
+            for pname, pol in policies.items():
+                # A* with any policy breaking ties still takes exactly d moves
+                F = astar(pd, c, cap, g.n, tie=pol)
+                assert F.status == "solved" and len(F.moves) == lab.d[i], (name, i, pname, "A* tie")
+                guided["A* tie " + pname] += F.expansions
+                if pname == "oracle":
+                    continue
+                # levin with any policy: never more than (q + 1) times bfs's expansions
+                F = levin(pd, c, cap, 5 * g.n, pol, q=4)
+                assert F.status == "solved" and F.expansions <= 5 * bfs_expansions, \
+                    (name, i, pname, F.status, F.expansions, bfs_expansions)
+                assert len(replay(pd, F.moves)[0]) == c and max(profile(pd, F.moves)) == F.peak <= cap
+                assert len(F.moves) >= lab.d[i] and F.peak >= lab.b[i]
+                guided["levin " + pname] += F.expansions
+                # a beam ends solved or stuck within the budget
+                F = beam(pd, c, cap, 200, pol, width=4)
+                assert F.status in ("solved", "stuck", "budget") and F.expansions <= 200
+                if F.status == "solved":
+                    assert len(replay(pd, F.moves)[0]) == c and len(F.moves) >= lab.d[i]
+                guided["beam solved " + pname] += F.status == "solved"
         far = next(i for i in states if lab.d[i] >= 2)
         for F in (astar(g.pd(far), c, cap, 1), bfs(g.pd(far), c, cap, 1)):
             assert F.status == "budget" and F.expansions == 1, (name, far, F.status)
@@ -347,6 +598,11 @@ if __name__ == "__main__":
               f"BFS {stats['BFS'][0] / len(states):.1f}; {time.time() - t:.1f}s")
         print(f"  without adding crossings (A* and BFS): exactly dm moves {mono['solved']} times "
               f"({mono['with R3']} through an R3), exhausted where dm is None {mono['exhausted']} times")
+        print(f"  guided: with the oracle, levin and a beam of one take exactly d moves in d expansions; "
+              f"A* with any tie-breaking policy takes exactly d; levin within (q + 1) x bfs; mean expansions "
+              + ", ".join(f"{k} {v / len(states):.1f}" for k, v in sorted(guided.items()) if "solved" not in k)
+              + f"; beams of 4 solve {guided['beam solved random']} (random) and "
+                f"{guided['beam solved adversary']} (adversary) of {len(states)}")
         if name == "6_2":
             i = g.index[X.key_of(B)]
             assert lab.d[i] == 4 and lab.b[i] == 8
@@ -361,5 +617,9 @@ if __name__ == "__main__":
     for F in (astar([(1, 1, 2, 2)], 0, 1, 10), bfs([(1, 1, 2, 2)], 0, 1, 10),
               random_walk([(1, 1, 2, 2)], 0, 1, 10, random.Random(0))):
         assert F.status == "solved" and len(F.moves) == 1 and replay([(1, 1, 2, 2)], F.moves)[0] == []
+    for F in (levin([(1, 1, 2, 2)], 0, 1, 10, flat), beam([(1, 1, 2, 2)], 0, 1, 10, flat),
+              astar([(1, 1, 2, 2)], 0, 1, 10, tie=flat)):
+        assert F.status == "solved" and len(F.moves) == 1 and replay([(1, 1, 2, 2)], F.moves)[0] == []
+    assert levin([], 0, 3, 10, flat).moves == [] and beam([], 0, 3, 10, flat).status == "solved"
     assert lower_bound(7, 3) == 2 and lower_bound(8, 3) == 3 and lower_bound(3, 3) == 0
     print(f"\nall self-test checks passed ({time.time() - t_all:.1f}s)")
