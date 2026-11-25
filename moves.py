@@ -391,6 +391,19 @@ def _result(pd: PD, D: Diagram, G: RegionGraph, signs, where, move: Move):
     return new, inherit, set()
 
 
+def carry(pd: PD, D: Diagram, G: RegionGraph, signs, where, move: Move, colors: Coloring,
+          quandle: Quandle) -> Tuple[PD, Coloring]:
+    """apply(pd, move, colors, quandle) for a move already known to apply, with
+    the pieces _result takes, so a search carries a coloring without
+    rebuilding the parent's region graph. Same result as apply."""
+    if move.kind in REMOVING:
+        return _delete(pd, sorted(set(G.corners[move.region].tolist())), colors)
+    new, inherit, stale = _result(pd, D, G, signs, where, move)
+    known = {e: k for e, k in colors.items() if e not in stale}
+    known.update({e: colors[f] for e, f in inherit.items()})
+    return new, _complete(new, [x[3] for x in Diagram.from_pd(new).crossings], known, quandle)
+
+
 def successors(pd: PD, max_crossings: Optional[int] = None) -> List[Tuple[Move, PD]]:
     """
     Every legal move with the PD code it gives, [(move, apply(pd, move)[0])]
@@ -521,6 +534,12 @@ if __name__ == "__main__":
         assert everything == [(m, apply(pd, m)[0]) for m in moves], name
         for cap in (n - 1, n, n + 1):
             assert successors(pd, cap) == [(m, q) for m, q in everything if len(q) <= cap], (name, cap)
+        # carry gives apply's PD code and coloring, move by move, for every coloring
+        aux = (D, region_graph(D), [x[3] for x in D.crossings], _where(pd))
+        for q, cs in colorings.items():
+            for c in cs[:4]:
+                for m in moves:
+                    assert carry(pd, *aux, m, c, quandles[q]) == apply(pd, m, c, quandles[q]), (name, q, m)
         print(f"{name:7s} {len(moves):3d} moves, distinct results R1-/R2-/R3/R1+/R2+: "
               f"{'/'.join(map(str, counts))}; colorings carried over: "
               f"{', '.join(f'{len(c)} for {q}' for q, c in colorings.items())}")
