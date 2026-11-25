@@ -82,6 +82,7 @@ class Encoded:
     label: np.ndarray           # (D,) its segment's label
     parity: np.ndarray          # (D,) 1 when it leaves its crossing over, 0 under
     pairs: np.ndarray           # (P, 2) the darts (i, j) of every R2+
+    edge: np.ndarray            # (D,) the PD label of its segment, for colorings per PD edge
 
     @property
     def n_darts(self) -> int:
@@ -117,7 +118,16 @@ def encode(pd: PD, G: Optional[RegionGraph] = None) -> Encoded:
     pairs = [(s + i, s + j) for s, k in zip(start.tolist(), degree.tolist())
              for i in range(k) for j in range(k) if i != j]
     return Encoded(len(pd), degree, start, site, ones, region, side, nxt, prv, twin, label, parity,
-                   np.array(pairs, dtype=np.int64).reshape(-1, 2))
+                   np.array(pairs, dtype=np.int64).reshape(-1, 2), np.asarray(G.segments)[seg].astype(np.int64))
+
+
+def color_classes(enc: Encoded, colors) -> np.ndarray:
+    """(D,) the color class of each dart's segment under a coloring per PD
+    edge ({label: color}): darts of one class have the same color. Only
+    equality is kept, since the names of the colors mean nothing (any
+    automorphism of the quandle renames them)."""
+    c = np.array([colors[int(e)] for e in enc.edge])
+    return np.unique(c, return_inverse=True)[1].astype(np.int64).ravel()
 
 
 def rows(enc: Encoded, moves: Sequence[Move]) -> np.ndarray:
@@ -187,11 +197,13 @@ class Batch:
     a: np.ndarray
     b: np.ndarray
     row_state: np.ndarray       # (M,)
+    color: Optional[np.ndarray] = None   # (D,) color_classes, compared within a state only
 
 
 def collate(encs: Sequence[Encoded], c_stars: Sequence[int],
-            row_lists: Optional[Sequence[np.ndarray]] = None) -> Batch:
-    """One batch of encodings; row_lists[s] are rows of state s (default: table)."""
+            row_lists: Optional[Sequence[np.ndarray]] = None, colors: Optional[Sequence[np.ndarray]] = None) -> Batch:
+    """One batch of encodings; row_lists[s] are rows of state s (default:
+    table), colors[s] its color_classes (optional)."""
     if row_lists is None:
         row_lists = [table(e) for e in encs]
     nd = np.array([e.n_darts for e in encs])
@@ -215,7 +227,8 @@ def collate(encs: Sequence[Encoded], c_stars: Sequence[int],
         dart_state=np.repeat(np.arange(len(encs)), nd),
         kind=kind, a=np.concatenate([r[:, 1] for r in row_lists]) + shift_a,
         b=np.concatenate([r[:, 2] for r in row_lists]) + shift_b,
-        row_state=np.repeat(np.arange(len(encs)), [len(r) for r in row_lists]))
+        row_state=np.repeat(np.arange(len(encs)), [len(r) for r in row_lists]),
+        color=None if colors is None else np.concatenate([np.asarray(c, dtype=np.int64) for c in colors]))
 
 
 def _onehot(x: np.ndarray, n: int) -> np.ndarray:
@@ -236,6 +249,25 @@ def dart_features(B: Batch) -> np.ndarray:
         _degree_hot(B.degree[own]), _onehot(B.site[own], SITES),
         _degree_hot(B.degree[across]), _onehot(B.site[across], SITES),
         (B.ones[own] / B.degree[own])[:, None].astype(np.float32)], 1)
+
+
+COLOR_SIZE = 4
+
+
+def color_features(B: Batch) -> np.ndarray:
+    """(D, COLOR_SIZE) float32: M4's input per dart from the coloring, which
+    only says which segments share a color: whether the next and the previous
+    dart around its region have its color, the share of its diagram's darts
+    with its color, and whether the coloring is constant."""
+    S = int(B.dart_state.max()) + 1 if len(B.dart_state) else 0
+    c = B.color
+    key = B.dart_state * (int(c.max()) + 1) + c
+    _, inv, counts = np.unique(key, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    per_state = np.bincount(B.dart_state, minlength=S)
+    classes = np.bincount(B.dart_state[np.unique(key, return_index=True)[1]], minlength=S)
+    return np.stack([c == c[B.nxt], c == c[B.prv], counts[inv] / per_state[B.dart_state],
+                     classes[B.dart_state] == 1], 1).astype(np.float32)
 
 
 def m0_features(B: Batch) -> np.ndarray:
@@ -359,6 +391,46 @@ if __name__ == "__main__":
         raise AssertionError("encoded the crossingless unknot")
     except ValueError:
         pass
+
+    # colorings (M4): the classes are the colors' equality, and the features don't change when an
+    # automorphism of the quandle renames the colors, nor under relabeling; constant gives all ones
+    from quandle import Quandle, find_colorings
+    from moves import segment_coloring, edge_map
+    colored = []
+    for name, p, t in (("3_1", 3, -1), ("4_1", 5, -1), ("3_1", 7, 3)):     # (Z/7, 3): not involutory
+        Qd = Quandle.alexander(p, t)
+        D0 = Diagram.from_pd(MINIMAL[name])
+        col = max((segment_coloring(D0, x) for x in find_colorings(D0, Qd)), key=lambda x: len(set(x.values())))
+        assert len(set(col.values())) > 1, name
+        for k in range(4):
+            T_ = tangle(MINIMAL[name], 8 + 4 * k, random.Random(f"color:{name}:{k}"), col, Qd)
+            colored.append((T_.end, T_.end_colors, p))
+    for pd, col, p in colored:
+        enc = encode(pd)
+        cls = color_classes(enc, col)
+        same_color = np.array([col[int(e)] for e in enc.edge])
+        assert ((cls[:, None] == cls[None, :]) == (same_color[:, None] == same_color[None, :])).all()
+        Bc = collate([enc], [0], colors=[cls])
+        Fc = color_features(Bc)
+        assert Fc.shape == (enc.n_darts, COLOR_SIZE) and Fc[:, 3].max() == 0     # not constant
+        for a, b in ((2, 1), (p - 1, 3), (1, 1)):        # x -> a x + b, an automorphism of (Z/p, t)
+            ren = {e: (a * x + b) % p for e, x in col.items()}
+            assert np.array_equal(color_features(collate([enc], [0], colors=[color_classes(enc, ren)])), Fc)
+        Q = X.relabeled(pd, rng)
+        em = edge_map(pd, Q)
+        E = encode(Q)
+        BQ = collate([E], [0], colors=[color_classes(E, {em[e]: x for e, x in col.items()})])
+        both = lambda B_: np.concatenate([dart_features(B_), color_features(B_)], 1)
+        assert sorted(map(tuple, both(Bc).round(6).tolist())) == sorted(map(tuple, both(BQ).round(6).tolist()))
+        const = color_features(collate([enc], [0], colors=[np.zeros(enc.n_darts, dtype=np.int64)]))
+        assert (const == 1).all()
+    encs = [encode(pd) for pd, _, _ in colored]
+    cls = [color_classes(e, col) for e, (_, col, _) in zip(encs, colored)]
+    whole = collate(encs, [0] * len(encs), colors=cls)
+    assert np.array_equal(color_features(whole),
+                          np.concatenate([color_features(collate([e], [0], colors=[c])) for e, c in zip(encs, cls)]))
+    print(f"{len(colored)} colored tangles: color classes are equal colors, and their features don't change "
+          f"under automorphisms of the quandle or relabeling; a batch's are its states'")
     print(f"{len(diagrams)} diagrams, {sum(n_moves.values())} moves {dict(n_moves)}: the table is "
           f"legal_moves exactly, rows and move_of invert each other, the map is consistent, and the "
           f"features don't change under relabeling and reversal")

@@ -16,7 +16,9 @@ and, guided by a policy (step 8), one score per legal move, read as logits:
                  it expands about g / pi(path) diagrams at most before a way
                  down of g moves; after every q of its expansions it makes
                  one of its own breadth-first search, exactly `bfs`'s, so it
-                 never takes more than (q + 1) times bfs's expansions
+                 never takes more than (q + 1) times bfs's expansions; with a
+                 value (an estimate h of the moves left), PHS*'s
+                 log(g + h) - log pi(path) instead, with the same bound
     beam         beam search: per level the `width` diagrams with the best
                  log pi(path), optionally re-ranked by a value (an estimate of
                  the moves left) among 4 * width
@@ -79,13 +81,15 @@ import numpy as np
 from quandle import Diagram
 from regions import region_graph
 # successors applies every move at once; the searches need the same pieces one move at a time
-from moves import PD, Move, CROSSING_CHANGE, apply, canonical, _legal, _result, _where
+from moves import PD, Move, CROSSING_CHANGE, apply, canonical, carry, _legal, _result, _where
 
 # a policy scores the legal moves of a diagram, higher is better, read as logits:
-# policy(pd, its region graph (None for []), the moves within the cap, depth) -> scores
-Policy = Callable[[PD, object, List[Move], int], Sequence[float]]
-# a value estimates the moves left from each diagram: value(pds) -> estimates
-Value = Callable[[List[PD]], Sequence[float]]
+# policy(pd, its region graph (None for []), the moves within the cap, depth) -> scores;
+# when the search carries a coloring, also colors= the diagram's coloring per PD edge
+Policy = Callable[..., Sequence[float]]
+# a value estimates the moves left from each diagram: value(pds) -> estimates, and
+# value(pds, colorings) when the search carries a coloring
+Value = Callable[..., Sequence[float]]
 
 
 @dataclass
@@ -96,6 +100,7 @@ class Found:
     generated: int               # moves listed, all together
     peak: Optional[int]          # most crossings on the returned path, the start included
     seconds: float
+    evaluations: int = 0         # levin with a value: diagrams whose moves left were estimated
 
 
 def lower_bound(c: int, c_star: int) -> int:
@@ -133,9 +138,20 @@ class _Tree:
     moves that reached them, and the contexts of the last few, so that the
     children of a parent can be applied without rebuilding its region graph."""
 
-    def __init__(self, start: PD, cap: int, monotone: bool = False, keep: int = 256):
+    def __init__(self, start: PD, cap: int, monotone: bool = False, keep: int = 256,
+                 colors: Optional[dict] = None, quandle=None):
         self.pds, self.parent, self.via, self.g = [start], [-1], [None], [0]
         self.cap, self.monotone, self.keep, self.cache = cap, monotone, keep, OrderedDict()
+        # with a coloring of the start, each node carries its own, moved along by moves.carry
+        self.quandle = quandle
+        self.colors = None if colors is None else [dict(colors)]
+
+    def colored(self, parent: int, move: Move):
+        """(the child's PD code, its coloring): the parent's coloring carried by the move."""
+        P, ctx = self.pds[parent], self.context(parent)
+        if ctx[1] is None:
+            return apply(P, move, self.colors[parent], self.quandle)
+        return carry(P, *ctx[1], move, self.colors[parent], self.quandle)
 
     def context(self, i: int):
         ctx = self.cache.get(i)
@@ -147,7 +163,12 @@ class _Tree:
             self.cache.move_to_end(i)
         return ctx
 
-    def add(self, pd: PD, parent: int, move: Move) -> int:
+    def add(self, pd: PD, parent: int, move: Move, colors: Optional[dict] = None) -> int:
+        if self.colors is not None:
+            if colors is None:
+                new, colors = self.colored(parent, move)
+                assert new == pd, "the carried coloring belongs to the child"
+            self.colors.append(colors)
         self.pds.append(pd)
         self.parent.append(parent)
         self.via.append(move)
@@ -176,26 +197,33 @@ def log_softmax(scores) -> np.ndarray:
 
 
 def _scores(policy: Policy, tree: "_Tree", i: int, ctx) -> np.ndarray:
-    """The policy's log-probabilities of the moves of node i."""
+    """The policy's log-probabilities of the moves of node i (given its
+    coloring too when the tree carries one)."""
     pd, aux, moves = ctx
     if not moves:
         return np.zeros(0)
-    lp = log_softmax(policy(pd, None if aux is None else aux[1], moves, tree.g[i]))
+    G = None if aux is None else aux[1]
+    if tree.colors is None:
+        lp = log_softmax(policy(pd, G, moves, tree.g[i]))
+    else:
+        lp = log_softmax(policy(pd, G, moves, tree.g[i], colors=tree.colors[i]))
     assert len(lp) == len(moves), "a policy gives one score per move"
     return lp
 
 
 def astar(pd: PD, c_star: int, cap: int, budget: int,
           h: Callable[[int, int], int] = lower_bound, monotone: bool = False,
-          tie: Optional[Policy] = None) -> Found:
+          tie: Optional[Policy] = None, colors: Optional[dict] = None, quandle=None) -> Found:
     """A* over the moves within cap, or only those that don't add crossings
     when monotone, expanding at most budget diagrams. With tie, the policy
-    breaks ties of f (-log pi in steps of 1/16), before deeper first."""
+    breaks ties of f (-log pi in steps of 1/16), before deeper first. With a
+    coloring of the start (and its quandle), each diagram carries its own,
+    and the policy sees it."""
     t0 = time.perf_counter()
     start = _start(pd)
     if len(start) == c_star:
         return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
-    tree = _Tree(start, cap, monotone)
+    tree = _Tree(start, cap, monotone, colors=colors, quandle=quandle)
     closed = {canonical(start)}
     heap: List[int] = []
     payload = array("q")             # per child generated: parent << 16 | index of the move
@@ -298,7 +326,8 @@ def bfs(pd: PD, c_star: int, cap: int, budget: int, monotone: bool = False) -> F
 
 
 def levin(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, q: Optional[int] = 4,
-          monotone: bool = False) -> Found:
+          monotone: bool = False, value: Optional[Value] = None, colors: Optional[dict] = None,
+          quandle=None) -> Found:
     """
     Levin tree search over the moves within cap: first the diagram with the
     least log g - log pi(path), where pi(path) is the product of the policy's
@@ -307,23 +336,36 @@ def levin(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, q: Optiona
     expansion of its own breadth-first search, exactly bfs's, so if bfs
     needs B expansions, levin needs at most (q + 1) B (q None: never).
     Exhausted, when either search has no diagram left, is a proof.
+
+    With value, the cost is PHS*'s (Orseau and Lelis, 2021), log(g + h) -
+    log pi(path), where h is the value's estimate of the moves left. A child
+    is first queued with the cost without h, which is lower since h >= 0;
+    when it is taken out it is applied, h is computed (once per diagram, up
+    to relabeling) and it is queued again with its full cost. So the order is
+    exactly best first by PHS*'s cost, and the breadth-first turns and their
+    bound don't change. Found.evaluations counts the diagrams valued.
+
+    With a coloring of the start (and its quandle), each diagram of the
+    guided search carries its own, and the policy and the value see it.
     """
     t0 = time.perf_counter()
     start = _start(pd)
     if len(start) == c_star:
         return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
-    tree = _Tree(start, cap, monotone)
+    tree = _Tree(start, cap, monotone, colors=colors, quandle=quandle)
     closed = {canonical(start)}
     lp = [0.0]                          # log pi of the path to each node
-    heap: list = []                     # (cost, order, parent, index of the move, log pi)
+    # (cost, order, parent, index of the move, log pi, None or (move, child, key) once valued)
+    heap: list = []
     S = _BFS(start, c_star, cap, monotone) if q is not None else None
-    expansions = generated = pushed = 0
+    expansions = generated = pushed = evaluations = 0
+    estimates: dict = {}                # canonical key -> the value's estimate
     ready: Optional[int] = 0            # the guided node to expand next
 
     def done(status, moves=(), peak=None):
         n = expansions + (S.expansions if S else 0)
         gen = generated + (S.generated if S else 0)
-        return Found(status, list(moves), n, gen, peak, time.perf_counter() - t0)
+        return Found(status, list(moves), n, gen, peak, time.perf_counter() - t0, evaluations)
 
     def expand(i):
         """The node of a goal among the children of i, or None."""
@@ -339,21 +381,42 @@ def levin(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, q: Optiona
         scores = _scores(policy, tree, i, ctx)
         for x in range(len(ctx[2])):
             v = lp[i] + scores[x]
-            heapq.heappush(heap, (log_g - v, pushed, i, x, v))
+            heapq.heappush(heap, (log_g - v, pushed, i, x, v, None))
             pushed += 1
         return None
 
     def advance():
         """The next new diagram of the guided search, or None."""
+        nonlocal evaluations
         while heap:
-            _, _, i, x, v = heapq.heappop(heap)
-            m, Q = _child(tree.context(i), x)
-            key = canonical(Q)
-            if key in closed:
-                continue
+            cost, order, i, x, v, known = heapq.heappop(heap)
+            C = None
+            if known is None:
+                m, Q = _child(tree.context(i), x)
+                key = canonical(Q)
+                if key in closed:
+                    continue
+                if value is not None:
+                    h = estimates.get(key)
+                    if h is None:
+                        if tree.colors is None:
+                            h = value([Q])[0]
+                        else:
+                            C = tree.colored(i, m)[1]
+                            h = value([Q], [C])[0]
+                        h = estimates[key] = max(0.0, float(h))
+                        evaluations += 1
+                    full = math.log(tree.g[i] + 1 + h) - v
+                    if full > cost:
+                        heapq.heappush(heap, (full, order, i, x, v, (m, Q, key, C)))
+                        continue
+            else:
+                m, Q, key, C = known
+                if key in closed:
+                    continue
             closed.add(key)
             lp.append(v)
-            return tree.add(Q, i, m)
+            return tree.add(Q, i, m, colors=C)
         return None
 
     while True:
@@ -383,7 +446,8 @@ def levin(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, q: Optiona
 
 
 def beam(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, width: int = 16,
-         value: Optional[Value] = None, monotone: bool = False) -> Found:
+         value: Optional[Value] = None, monotone: bool = False, colors: Optional[dict] = None,
+         quandle=None) -> Found:
     """
     Beam search over the moves within cap. Each level expands its diagrams;
     their children are ranked by log pi(path), and the best `width` new ones
@@ -397,7 +461,7 @@ def beam(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, width: int 
     start = _start(pd)
     if len(start) == c_star:
         return Found("solved", [], 0, 0, len(start), time.perf_counter() - t0)
-    tree = _Tree(start, cap, monotone, keep=max(256, 8 * width))
+    tree = _Tree(start, cap, monotone, keep=max(256, 8 * width), colors=colors, quandle=quandle)
     seen = {canonical(start)}
     lp = {0: 0.0}
     level = [0]
@@ -433,7 +497,10 @@ def beam(pd: PD, c_star: int, cap: int, budget: int, policy: Policy, width: int 
             if len(nxt) >= take:
                 break
         if value is not None and len(nxt) > width:
-            v = value([tree.pds[j] for j in nxt])
+            if tree.colors is None:
+                v = value([tree.pds[j] for j in nxt])
+            else:
+                v = value([tree.pds[j] for j in nxt], [tree.colors[j] for j in nxt])
             order = sorted(range(len(nxt)), key=lambda y: (v[y], -lp[nxt[y]], y))
             nxt = [nxt[y] for y in order[:width]]
         level = nxt
@@ -484,6 +551,63 @@ if __name__ == "__main__":
         return sizes
 
     DOWN = {"R1-", "R2-", "R3"}
+
+    def carried_colorings(g, states, cap, c):
+        """With a coloring of the start, every node of a search carries the
+        coloring apply gives along its path, the policy and the value see
+        valid colorings, and a policy that ignores them searches the same."""
+        from quandle import Quandle, find_colorings
+        from moves import segment_coloring, is_coloring
+        Q = Quandle.alexander(3, -1)
+        seen = Counter()
+
+        score = lambda moves: [0.5 * CROSSING_CHANGE[m.kind] + (x % 3) for x, m in enumerate(moves)]
+        estimate = lambda pds: [float(len(P) - c) for P in pds]
+
+        def checking(P, G, moves, depth, colors=None):
+            assert colors is not None and is_coloring(P, colors, Q)
+            seen["policy"] += 1
+            return score(moves)
+
+        def checking_value(pds, colorings=None):
+            assert colorings is not None and all(is_coloring(P, C, Q) for P, C in zip(pds, colorings))
+            seen["value"] += len(pds)
+            return estimate(pds)
+
+        plain = lambda P, G, moves, depth: score(moves)
+        rng = random.Random("carried")
+        for i in states[:40]:
+            pd = g.pd(i)
+            D = Diagram.from_pd(pd)
+            col = max((segment_coloring(D, x) for x in find_colorings(D, Q)), key=lambda x: len(set(x.values())))
+            assert len(set(col.values())) > 1
+            # a walk through the tree: each node's coloring is apply's along the path
+            T = _Tree(_start(pd), cap, colors=col, quandle=Q)
+            j, P, C = 0, _start(pd), col
+            for _ in range(6):
+                ctx = T.context(j)
+                if not ctx[2]:
+                    break
+                x = rng.randrange(len(ctx[2]))
+                m, N = _child(ctx, x)
+                j = T.add(N, j, m)
+                P, C = apply(P, m, C, Q)
+                assert P == N and T.colors[j] == C and is_coloring(N, C, Q)
+                seen["walk"] += 1
+            # the searches with the coloring: valid colorings seen, the same searches as without
+            pairs = ((levin(pd, c, cap, 3000, checking, q=4, value=checking_value, colors=col, quandle=Q),
+                      levin(pd, c, cap, 3000, plain, q=4, value=estimate)),
+                     (beam(pd, c, cap, 300, checking, width=4, value=checking_value, colors=col, quandle=Q),
+                      beam(pd, c, cap, 300, plain, width=4, value=estimate)),
+                     (astar(pd, c, cap, 3000, tie=checking, colors=col, quandle=Q),
+                      astar(pd, c, cap, 3000, tie=plain)))
+            for F, E in pairs:
+                assert (F.status, F.moves, F.expansions) == (E.status, E.moves, E.expansions), (i, F, E)
+                seen["searches"] += 1
+        assert all(seen[k] for k in ("policy", "value", "walk", "searches")), seen
+        print(f"  carried colorings: {seen['walk']} steps of tree walks equal apply's coloring; "
+              f"{seen['searches']} searches showed {seen['policy']} valid colorings to the policy and "
+              f"{seen['value']} to the value")
     A = [(7, 4, 8, 3), (4, 7, 5, 1), (5, 3, 6, 2), (8, 1, 2, 6)]  # example A: 3_1, an R3 before any removal
 
     # first, cheaply: B has no R1, R2 or R3 site, so within its own 7 crossings nothing moves,
@@ -491,7 +615,8 @@ if __name__ == "__main__":
     flat = lambda P, G, moves, depth: [0.0] * len(moves)
     for F in (astar(B, 6, 7, 1000), bfs(B, 6, 7, 1000), random_walk(B, 6, 7, 1000, random.Random(0)),
               astar(B, 6, 20, 1000, monotone=True), bfs(B, 6, 20, 1000, monotone=True),
-              levin(B, 6, 7, 1000, flat), levin(B, 6, 7, 1000, flat, q=None), astar(B, 6, 7, 1000, tie=flat)):
+              levin(B, 6, 7, 1000, flat), levin(B, 6, 7, 1000, flat, q=None), astar(B, 6, 7, 1000, tie=flat),
+              levin(B, 6, 7, 1000, flat, value=lambda pds: [1.0] * len(pds))):
         assert F.status == "exhausted" and F.expansions == 1, F.status
     F = beam(B, 6, 7, 1000, flat)
     assert F.status == "stuck" and F.expansions == 1, F.status
@@ -522,6 +647,10 @@ if __name__ == "__main__":
         policies = {"oracle": oracle,
                     "random": lambda P, G, moves, depth: [noise.random() for _ in moves],
                     "adversary": lambda P, G, moves, depth: [3.0 * CROSSING_CHANGE[m.kind] for m in moves]}
+        exact = lambda pds: [float(dist(P)) for P in pds]
+        values = {"noisy": lambda pds: [dist(P) + 2 * noise.random() for P in pds],
+                  "adversary": lambda pds: [max(0.0, 3.0 * (cap - len(P))) for P in pds]}
+        evaluated = Counter()
         for i in states:
             pd = g.pd(i)
             # within the cap a search can't expand more diagrams than the atlas holds
@@ -566,6 +695,7 @@ if __name__ == "__main__":
                 assert W.status == "budget" and W.expansions == 50, (name, i, W.status)
             # guided (step 8): with the oracle, levin and a beam of one take exactly d moves in d expansions
             for what, F in (("levin", levin(pd, c, cap, g.n, oracle, q=None)),
+                            ("levin+v", levin(pd, c, cap, g.n, oracle, q=None, value=exact)),
                             ("beam", beam(pd, c, cap, g.n, oracle, width=1))):
                 assert F.status == "solved" and len(F.moves) == lab.d[i] == F.expansions, \
                     (name, i, what, F.status, len(F.moves), F.expansions, lab.d[i])
@@ -584,12 +714,31 @@ if __name__ == "__main__":
                 assert len(replay(pd, F.moves)[0]) == c and max(profile(pd, F.moves)) == F.peak <= cap
                 assert len(F.moves) >= lab.d[i] and F.peak >= lab.b[i]
                 guided["levin " + pname] += F.expansions
+                # with a value too, however good or bad: the same bound
+                if pname == "random":
+                    # the exact value helps a fixed uninformative policy (it can't be ignored)
+                    fixed = lambda P, G, moves, depth: [(hash((len(P), x, depth)) % 997) / 997.0
+                                                        for x in range(len(moves))]
+                    for vname, val in (("none", None), ("exact", exact)):
+                        F = levin(pd, c, cap, 5 * g.n, fixed, q=4, value=val)
+                        assert F.status == "solved"
+                        guided[f"levin+v fixed {vname}"] += F.expansions
+                for vname, val in values.items():
+                    F = levin(pd, c, cap, 5 * g.n, pol, q=4, value=val)
+                    assert F.status == "solved" and F.expansions <= 5 * bfs_expansions, \
+                        (name, i, pname, vname, F.status, F.expansions, bfs_expansions)
+                    assert len(replay(pd, F.moves)[0]) == c and max(profile(pd, F.moves)) == F.peak <= cap
+                    assert len(F.moves) >= lab.d[i] and F.peak >= lab.b[i]
+                    guided[f"levin+v {pname} {vname}"] += F.expansions
+                    evaluated[vname] += F.evaluations
                 # a beam ends solved or stuck within the budget
                 F = beam(pd, c, cap, 200, pol, width=4)
                 assert F.status in ("solved", "stuck", "budget") and F.expansions <= 200
                 if F.status == "solved":
                     assert len(replay(pd, F.moves)[0]) == c and len(F.moves) >= lab.d[i]
                 guided["beam solved " + pname] += F.status == "solved"
+        if name == "3_1":
+            carried_colorings(g, states, cap, c)
         far = next(i for i in states if lab.d[i] >= 2)
         for F in (astar(g.pd(far), c, cap, 1), bfs(g.pd(far), c, cap, 1)):
             assert F.status == "budget" and F.expansions == 1, (name, far, F.status)
@@ -598,8 +747,14 @@ if __name__ == "__main__":
               f"BFS {stats['BFS'][0] / len(states):.1f}; {time.time() - t:.1f}s")
         print(f"  without adding crossings (A* and BFS): exactly dm moves {mono['solved']} times "
               f"({mono['with R3']} through an R3), exhausted where dm is None {mono['exhausted']} times")
-        print(f"  guided: with the oracle, levin and a beam of one take exactly d moves in d expansions; "
-              f"A* with any tie-breaking policy takes exactly d; levin within (q + 1) x bfs; mean expansions "
+        assert all(evaluated.values()), evaluated
+        # (ignoring the value would give exactly the same expansions: the policy is deterministic)
+        assert guided["levin+v fixed exact"] <= 0.95 * guided["levin+v fixed none"], \
+            (name, guided["levin+v fixed exact"], guided["levin+v fixed none"])
+        print(f"  guided: with the oracle, levin (with and without the exact value) and a beam of one take "
+              f"exactly d moves in d expansions; A* with any tie-breaking policy takes exactly d; levin within "
+              f"(q + 1) x bfs, with a noisy or adversarial value too ({dict(evaluated)} diagrams valued); "
+              f"mean expansions "
               + ", ".join(f"{k} {v / len(states):.1f}" for k, v in sorted(guided.items()) if "solved" not in k)
               + f"; beams of 4 solve {guided['beam solved random']} (random) and "
                 f"{guided['beam solved adversary']} (adversary) of {len(states)}")

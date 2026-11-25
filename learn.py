@@ -95,8 +95,8 @@ import search
 import exact_bfs as X
 import bench
 from bench import to_pd, unit
-from quandle import Diagram
-from moves import Move, apply, legal_moves
+from quandle import Diagram, Quandle
+from moves import Move, apply, legal_moves, segment_coloring, is_coloring
 from baseline import move_row
 from untangle import tangle, replay, simplify_r3
 from trace_data import coloring_quandle
@@ -106,16 +106,22 @@ CLASSES = ("monotone", "plateau", "climb")
 DART_FIELDS = ("nxt", "prv", "twin", "region", "side", "label", "parity")
 REGION_FIELDS = ("degree", "site", "ones")
 STORES = ("train_atlas", "val_atlas", "eval_atlas", "train_tangles", "val_tangles")
-SEARCHES = ("levin", "beam", "astar")
-METHOD = {"levin": "levin", "beam": "beam", "astar": "A*tie"}
-OPTIMAL = {"A*tie"}                        # the fewest moves within the cap
-COMPLETE = {"levin", "A*tie"}              # exhausted is a proof
+SEARCHES = ("levin", "levinv", "beam", "beamnov", "astar")
+METHOD = {"levin": "levin", "levinv": "levin+v", "beam": "beam", "beamnov": "beam nov", "astar": "A*tie"}
+OPTIMAL = {"astar"}                        # the fewest moves within the cap
+COMPLETE = {"levin", "levinv", "astar"}    # exhausted is a proof
+LEVIN = {"levin", "levinv"}
+Q_DEFAULT, WIDTH_DEFAULT = 4, 16
 INCOMPLETE = 3
 
 E_OPT = "extract: an optimal move of a sampled atlas state leads to a state with d - 1"
 E_SLOT = "extract: the rows of the optimal moves give the moves back"
 E_HELD = "extract: no training diagram is a problem outside train"
 E_PATH = "extract: a sampled tangle's untangle replays to c*"
+E_STEP = "extract: the stored row of each recorded move is a legal move and gives the move back"
+E_ALIGN = "colors: each state's darts, encoded again from its diagram, are the stored ones"
+E_COLOR = "colors: a sampled state's coloring is a coloring of its diagram by its knot's quandle"
+E_NONTRIV = "colors: every state of a knot whose quandle colors it non-constantly is so colored"
 L_ASTAR = "learned: A*tie takes as many moves as A* when both solve"
 L_LEVIN = "learned: levin solves within (q + 1) x the expansions of BFS when BFS solved"
 
@@ -188,14 +194,24 @@ def _key(k, a, b) -> np.ndarray:
     return (np.asarray(k, dtype=np.int64) << 42) | (np.asarray(a, dtype=np.int64) << 21) | np.asarray(b, dtype=np.int64)
 
 
+def colors_path(path: str) -> str:
+    return path[:-len(".npz")] + ".colors.npz"
+
+
 class Store:
-    """The arrays a Writer saved, read into memory, and batches of them."""
+    """The arrays a Writer saved, read into memory, and batches of them; with
+    a coloring per state when --extract-colors wrote one next to it."""
 
     def __init__(self, path: str):
         with np.load(path) as z:
             self.z = {k: z[k] for k in z.files}
         self.n = len(self.z["n_darts"])
         self.moves = "pair_off" in self.z
+        self.colored = os.path.exists(colors_path(path))
+        if self.colored:
+            with np.load(colors_path(path)) as z:
+                self.z["color"], self.z["nontrivial"] = z["color"], z["nontrivial"]
+            assert len(self.z["color"]) == len(self.z["nxt"]) and len(self.z["nontrivial"]) == self.n, path
 
     def __len__(self):
         return self.n
@@ -246,7 +262,8 @@ class Store:
             degree=z["degree"][rs].astype(np.int64), site=site, ones=z["ones"][rs].astype(np.int64),
             region_state=region_state, region=g("region") + np.repeat(roff, nd), side=g("side"),
             nxt=g("nxt") + dshift, prv=g("prv") + dshift, twin=g("twin") + dshift, label=g("label"),
-            parity=g("parity"), dart_state=dart_state, kind=kind, a=a, b=b, row_state=row_state)
+            parity=g("parity"), dart_state=dart_state, kind=kind, a=a, b=b, row_state=row_state,
+            color=g("color") if self.colored else None)
         return B, target
 
 
@@ -366,6 +383,168 @@ def extract(args) -> int:
     return 0 if summary["passed"] else 1
 
 
+PATH_SOURCES = ("tangles", "climbs")
+PATH_FROM = ("tangle", "A*", "composite", "walk")
+PATH_STORES = ("train_paths", "val_paths")
+
+
+def extract_paths(args) -> int:
+    """train_paths.npz and val_paths.npz: diagrams along the recorded ways
+    down of the train and val tangles and climbs, each with the row of its
+    recorded next move (to imitate) and the moves left (an upper bound on d)."""
+    t0 = time.time()
+    path = os.path.join(args.bench, "problems.jsonl.gz")
+    os.makedirs(args.out, exist_ok=True)
+    held = set()
+    for p in bench.read_problems(path):
+        if p["split"] != "train":
+            held.add(problem_key(p))
+    print(f"{len(held)} held out, {time.time() - t0:.0f}s")
+    writers = {s: Writer(moves=True) for s in ("train_paths", "val_paths")}
+    checks = {E_PATH: True, E_STEP: True}       # the held-out filter is recomputed by the self-test
+    rng = random.Random(f"{args.seed}:learn:paths")
+    skipped, counts, path_checks = Counter(), Counter(), Counter()
+    for line, p in enumerate(bench.read_problems(path)):
+        if p["source"] not in PATH_SOURCES or p["split"] not in ("train", "val") or p["label"]["kind"] != "upper":
+            continue
+        store = p["split"] + "_paths"
+        rows_ = p["label"]["path"]
+        L = len(rows_)
+        if p["source"] == "tangles":
+            # the same diagrams as 8a's tangle stores
+            chosen = set(sorted(range(L), key=lambda x: unit(f"learn:{p['id']}:{x}"))[:args.per_path])
+            src, frm, steps = 0, 0, p["info"]["steps"]
+        else:
+            chosen = set(sorted(range(L), key=lambda x: unit(f"learn:{p['id']}:{x}"))[:args.per_climb])
+            src, frm, steps = 1, PATH_FROM.index(p["label"]["from"]), 0
+        full = rng.random() < args.path_share
+        last = L if full else max(chosen)
+        P = to_pd(p["pd"])
+        for x in range(last + 1):
+            if x in chosen:
+                if store == "train_paths" and X.key_of(P) in held:
+                    skipped[p["source"]] += 1
+                else:
+                    enc = FE.encode(P)
+                    m = Move(*rows_[x])
+                    R = FE.rows(enc, [m])
+                    checks[E_STEP] &= FE.move_of(enc, R[0]) == m and tuple(R[0]) in set(map(tuple, FE.table(enc)))
+                    writers[store].add(enc, R, line=line, step=x, crossings=len(P), c_star=p["c_star"],
+                                       upper=L - x, src=src, frm=frm, steps=steps)
+                    counts[(store, p["source"])] += 1
+            if x < L:
+                P = apply(P, Move(*rows_[x]))[0]
+        if full:
+            checks[E_PATH] &= len(P) == p["c_star"]
+            path_checks[p["source"]] += 1
+    for s, w in writers.items():
+        w.save(os.path.join(args.out, s + ".npz"))
+    print(f"encoded {dict((f'{a} {b}', n) for (a, b), n in counts.items())}, skipped held-out diagrams "
+          f"along train paths {dict(skipped)}, {time.time() - t0:.0f}s")
+    summary = {"held": len(held), "counts": {f"{a} {b}": n for (a, b), n in counts.items()},
+               "skipped": dict(skipped), "paths_checked": dict(path_checks),
+               "params": {k: getattr(args, k) for k in ("per_path", "per_climb", "path_share", "seed")},
+               "checks": checks, "passed": all(checks.values()), "seconds": round(time.time() - t0)}
+    with open(os.path.join(args.out, "extract_paths.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=1)
+    for name, ok in checks.items():
+        print(f"  {name:75s} {'ok' if ok else 'FAILED'}")
+    print(f"  ({dict(path_checks)} whole paths checked)")
+    return 0 if summary["passed"] else 1
+
+
+def extract_colors(args) -> int:
+    """<store>.colors.npz next to every store: a coloring of each state by its
+    knot's quandle (trace_data.coloring_quandle, as the bench colors), as the
+    color class of each dart. An atlas state gets a random coloring, non-constant
+    when one exists; the states along a recorded path get the start's random
+    coloring carried by the recorded moves, as a search carries it."""
+    from check_moves import random_coloring
+    t0 = time.time()
+    path = os.path.join(args.bench, "problems.jsonl.gz")
+    names = [s for s in STORES + PATH_STORES if os.path.exists(os.path.join(args.out, s + ".npz"))]
+    need = set()
+    for s in names:
+        with np.load(os.path.join(args.out, s + ".npz")) as z:
+            need.update(z["line"].tolist())
+    problems = {}
+    for line, p in enumerate(bench.read_problems(path)):
+        if line in need:
+            problems[line] = {"id": p["id"], "pd": p["pd"], "quandle": p["quandle"],
+                              "path": p["label"].get("path")}
+    print(f"{len(problems)} problems for {', '.join(names)}, {time.time() - t0:.0f}s")
+    checks = {E_ALIGN: True, E_COLOR: True, E_NONTRIV: True}
+    rng = random.Random(f"{args.seed}:colors")
+    report = {}
+    quandles = {}
+
+    def start_coloring(p, P):
+        q = p["quandle"]
+        if q is None:
+            return None, None
+        if tuple(q) not in quandles:
+            quandles[tuple(q)] = Quandle.alexander(*q)
+        D = Diagram.from_pd(P)
+        return quandles[tuple(q)], segment_coloring(D, random_coloring(D, q[0], q[1],
+                                                                        random.Random(f"{args.seed}:color:{p['id']}")))
+
+    for s in names:
+        out = colors_path(os.path.join(args.out, s + ".npz"))
+        if os.path.exists(out) and not getattr(args, "redo", False):
+            with np.load(out) as z:
+                report[s] = {"states": len(z["nontrivial"]), "nontrivial": int(z["nontrivial"].sum()),
+                             "colorings_checked": "earlier run"}
+            print(f"  {s}: done earlier ({out}), kept")
+            continue
+        st = Store(os.path.join(args.out, s + ".npz"))
+        color = np.zeros(len(st["nxt"]), dtype=np.int16)
+        nontrivial = np.zeros(len(st), dtype=bool)
+        # the states of each problem, by their step along its recorded path (atlas states have none)
+        steps = st["step"] if "step" in st.z else np.zeros(len(st), dtype=np.int64)
+        by_line = defaultdict(list)
+        for x in range(len(st)):
+            by_line[int(st["line"][x])].append((int(steps[x]), x))
+        checked = 0
+        for line, xs in by_line.items():
+            p = problems[line]
+            P = to_pd(p["pd"])
+            Q, C = start_coloring(p, P)
+            at = 0
+            for step, x in sorted(xs):
+                while at < step:
+                    P, C = apply(P, Move(*p["path"][at]), C, Q)
+                    at += 1
+                enc = FE.encode(P)
+                o, n = int(st["dart_off"][x]), int(st["n_darts"][x])
+                checks[E_ALIGN] &= n == enc.n_darts and all(
+                    np.array_equal(st[f][o:o + n], getattr(enc, f)) for f in ("nxt", "twin", "label", "parity"))
+                if C is None:
+                    cls = np.zeros(n, dtype=np.int64)
+                else:
+                    cls = FE.color_classes(enc, C)
+                    checks[E_NONTRIV] &= cls.max() > 0
+                    if rng.random() < args.check_share * 10:
+                        checks[E_COLOR] &= is_coloring(P, C, Q)
+                        checked += 1
+                color[o:o + n] = cls
+                nontrivial[x] = cls.max() > 0
+        with open(out + ".tmp", "wb") as f:
+            np.savez(f, color=color, nontrivial=nontrivial)
+        os.replace(out + ".tmp", out)
+        report[s] = {"states": len(st), "nontrivial": int(nontrivial.sum()), "colorings_checked": checked}
+        print(f"  {s}: {len(st)} states, {int(nontrivial.sum())} colored non-constantly, {checked} colorings "
+              f"checked, {time.time() - t0:.0f}s")
+        del st
+    checks = {k: bool(v) for k, v in checks.items()}
+    summary = {"stores": report, "checks": checks, "passed": all(checks.values()), "seed": args.seed,
+               "seconds": round(time.time() - t0)}
+    with open(os.path.join(args.out, "extract_colors.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=1)
+    for name, ok in checks.items():
+        print(f"  {name:75s} {'ok' if ok else 'FAILED'}")
+    return 0 if summary["passed"] else 1
+
+
 # --------------------------------------------------------------------------
 # the models
 # --------------------------------------------------------------------------
@@ -393,7 +572,12 @@ def tensors(B: FE.Batch, kind: str) -> dict:
         T["x_state"] = torch.from_numpy(state_features(B))
         return T
     L = lambda x: torch.from_numpy(np.asarray(x, dtype=np.int64))
-    T.update(x_dart=torch.from_numpy(FE.dart_features(B)), nxt=L(B.nxt), prv=L(B.prv), twin=L(B.twin),
+    x_dart = FE.dart_features(B)
+    if kind == "M4":
+        assert B.color is not None, "M4 needs the coloring of every state"
+        x_dart = np.concatenate([x_dart, FE.color_features(B)], 1)
+        T["cls"] = L(B.color)
+    T.update(x_dart=torch.from_numpy(x_dart), nxt=L(B.nxt), prv=L(B.prv), twin=L(B.twin),
              region=L(B.region), dart_state=L(B.dart_state), R=len(B.degree),
              degree=torch.from_numpy(B.degree.astype(np.float32)),
              cross=torch.from_numpy((B.crossings / 10).astype(np.float32)))
@@ -405,6 +589,14 @@ def tensors(B: FE.Batch, kind: str) -> dict:
     T.update(i0=L(i0), a0=L(B.a[i0]), k0=F.one_hot(L(B.kind[i0]), 3).float(), s0=L(B.row_state[i0]),
              i3=L(i3), a3=L(B.a[i3]), sign3=torch.from_numpy(np.where(B.b[i3] == 0, 1.0, -1.0).astype(np.float32))[:, None],
              s3=L(B.row_state[i3]), i4=L(i4), a4=L(a4), b4=L(b4), gap4=torch.from_numpy(gap), s4=L(B.row_state[i4]))
+    if kind != "M2":
+        # attention: each dart's place among its diagram's darts (they are contiguous), and the padding
+        count = np.bincount(B.dart_state, minlength=S)
+        pos = np.arange(len(B.dart_state)) - (np.cumsum(count) - count)[B.dart_state]
+        dmax = int(count.max())
+        pad = np.arange(dmax)[None, :] >= count[:, None]
+        T.update(pos=L(pos), dmax=dmax, pad=torch.from_numpy(pad),
+                 padbias=torch.from_numpy(np.where(pad, -1e9, 0.0).astype(np.float32)))
     return T
 
 
@@ -427,16 +619,51 @@ class Flat(nn.Module):
         return z, v
 
 
-class DartNet(nn.Module):
-    """M2: message passing on the darts of the map."""
+class Attention(nn.Module):
+    """M3: a pre-norm transformer block over the darts of each diagram. The
+    darts of a batch are padded per diagram, and the padding is masked, so no
+    dart attends to another diagram's. M4: each head also adds a learned bias
+    to the pairs of darts whose segments have the same color."""
 
-    def __init__(self, kind: str = "M2", hidden: int = 64, layers: int = 4, **_):
+    def __init__(self, H: int, heads: int = 4, colored: bool = False):
+        super().__init__()
+        self.heads = heads
+        self.norm1, self.norm2 = nn.LayerNorm(H), nn.LayerNorm(H)
+        self.attn = nn.MultiheadAttention(H, heads, batch_first=True)
+        self.ff = nn.Sequential(nn.Linear(H, 2 * H), nn.ReLU(), nn.Linear(2 * H, H))
+        self.same = nn.Parameter(torch.zeros(heads)) if colored else None
+
+    def forward(self, h, T, same=None):
+        S, L, ds, pos = T["S"], T["dmax"], T["dart_state"], T["pos"]
+        x = h.new_zeros(S, L, h.shape[1])
+        x[ds, pos] = self.norm1(h)
+        if self.same is None:
+            a = self.attn(x, x, x, key_padding_mask=T["pad"], need_weights=False)[0]
+        else:
+            # (S, heads, L, L): the color bias, and the padded keys masked
+            bias = same[:, None] * self.same[None, :, None, None] + T["padbias"][:, None, None, :]
+            a = self.attn(x, x, x, attn_mask=bias.reshape(S * self.heads, L, L), need_weights=False)[0]
+        h = h + a[ds, pos]
+        return h + self.ff(self.norm2(h))
+
+
+class DartNet(nn.Module):
+    """M2: message passing on the darts of the map. M3: with attention over
+    all the darts of the diagram after rounds 2 and 4. M4: M3 with the
+    coloring, as features per dart (features.color_features) and as a bias
+    of attention between darts of the same color."""
+
+    def __init__(self, kind: str = "M2", hidden: int = 64, layers: int = 4, heads: int = 4, **_):
         super().__init__()
         self.kind, H = kind, hidden
-        self.inp = nn.Linear(FE.DART_SIZE, H)
+        self.colored = kind == "M4"
+        self.inp = nn.Linear(FE.DART_SIZE + (FE.COLOR_SIZE if self.colored else 0), H)
         self.steps = nn.ModuleList([nn.Sequential(nn.Linear(4 * H, H), nn.ReLU(), nn.Linear(H, H))
                                     for _ in range(layers)])
         self.norms = nn.ModuleList([nn.LayerNorm(H) for _ in range(layers)])
+        # after which rounds (0-based) a block of attention comes
+        self.after = [x for x in (1, 3) if x < layers] if kind in ("M3", "M4") else []
+        self.attention = nn.ModuleList([Attention(H, heads, self.colored) for _ in self.after])
         self.removal = mlp(3 * H + 3, H, 1)
         self.kink = mlp(3 * H + 1, H, 1)
         self.bigon = mlp(4 * H + 3, H, 1)
@@ -444,8 +671,16 @@ class DartNet(nn.Module):
 
     def forward(self, T):
         h = torch.relu(self.inp(T["x_dart"]))
-        for step, norm in zip(self.steps, self.norms):
+        blocks = dict(zip(self.after, self.attention))
+        same = None
+        if self.colored:
+            cls = torch.full((T["S"], T["dmax"]), -1, dtype=torch.int64)
+            cls[T["dart_state"], T["pos"]] = T["cls"]
+            same = (cls[:, :, None] == cls[:, None, :]).float()
+        for x, (step, norm) in enumerate(zip(self.steps, self.norms)):
             h = norm(h + step(torch.cat([h, h[T["nxt"]], h[T["prv"]], h[T["twin"]]], 1)))
+            if x in blocks:
+                h = blocks[x](h, T, same)
         S, H, ds = T["S"], h.shape[1], T["dart_state"]
         count = torch.bincount(ds, minlength=S).clamp_min(1).float()[:, None]
         mean = torch.zeros(S, H).index_add(0, ds, h) / count
@@ -465,8 +700,12 @@ class DartNet(nn.Module):
         return z, v
 
 
+DART_MODELS = ("M2", "M3", "M4")
+MODELS = ("M0", "M1") + DART_MODELS
+
+
 def build_model(kind: str, **hp) -> nn.Module:
-    return DartNet(kind, **hp) if kind == "M2" else Flat(kind, **hp)
+    return DartNet(kind, **hp) if kind in DART_MODELS else Flat(kind, **hp)
 
 
 def policy_terms(z, row_state, target, S):
@@ -486,7 +725,7 @@ def policy_terms(z, row_state, target, S):
 # --train
 # --------------------------------------------------------------------------
 
-EPOCHS = {"M0": 6, "M1": 10, "M2": 30}
+EPOCHS = {"M0": 6, "M1": 10, "M2": 30, "M3": 12, "M4": 12}
 
 
 def model_dir(args) -> str:
@@ -520,17 +759,55 @@ def evaluate_values(model, store: Store, chunk: int = 512) -> np.ndarray:
     return np.concatenate(out) if out else np.zeros(0)
 
 
+def evaluate_paths(model, store: Store, idx=None, chunk: int = 256):
+    """Per state of a paths store: (-log p(recorded move), the moves scored
+    above it, d_hat)."""
+    idx = np.arange(len(store)) if idx is None else np.asarray(idx)
+    out = [], [], []
+    with torch.inference_mode():
+        for x in range(0, len(idx), chunk):
+            B, target = store.batch(idx[x:x + chunk])
+            T = tensors(B, model.kind)
+            z, v = model(T)
+            nll, _ = policy_terms(z, T["row_state"], torch.from_numpy(target), T["S"])
+            rs = T["row_state"]
+            t = torch.zeros(T["S"]).index_copy(0, rs[torch.from_numpy(target)], z[torch.from_numpy(target)])
+            above = torch.zeros(T["S"]).index_add(0, rs, (z > t[rs]).float())
+            out[0].append(nll.numpy()), out[1].append(above.numpy()), out[2].append(v.numpy())
+    return tuple(np.concatenate(o) if o else np.zeros(0) for o in out)
+
+
+def path_pools(store: Store, source: str) -> Dict[str, np.ndarray]:
+    """The states of a paths store to imitate, per source."""
+    src = store["src"]
+    pools = {"tangles": np.flatnonzero(src == 0)}
+    if source == "all":
+        pools["climbs"] = np.flatnonzero(src == 1)
+    return pools
+
+
 def validate(model, stores, args) -> dict:
     va = stores["val_atlas"]
     nll, ok, v = evaluate_atlas(model, va)
     d = va["d"].astype(np.float32)
-    vt = evaluate_values(model, stores["val_tangles"])
-    up = stores["val_tangles"]["upper"].astype(np.float32)
     huber = float(F.smooth_l1_loss(torch.from_numpy(v), torch.from_numpy(d)))
+    out = {"nll": float(nll.mean()), "top1": float(ok.mean()), "value_mae": float(np.abs(v - d).mean()),
+           "huber": huber}
+    if args.paths_source == "none":
+        vt = evaluate_values(model, stores["val_tangles"])
+        up = stores["val_tangles"]["upper"].astype(np.float32)
+        imit = 0.0
+    else:
+        vp = stores["val_paths"]
+        idx = np.concatenate(list(path_pools(vp, args.paths_source).values()))
+        pn, above, vt = evaluate_paths(model, vp, idx)
+        up = vp["upper"][idx].astype(np.float32)
+        imit = float(pn.mean())
+        out.update(imit_nll=imit, imit_top1=float((above == 0).mean()), imit_top5=float((above < 5).mean()))
     onesided = float((np.maximum(vt - up, 0) ** 2).mean()) if len(vt) else 0.0
-    return {"nll": float(nll.mean()), "top1": float(ok.mean()), "value_mae": float(np.abs(v - d).mean()),
-            "huber": huber, "over_upper": float((vt > up).mean()) if len(vt) else 0.0, "onesided": onesided,
-            "loss": float(nll.mean()) + args.w_value * huber + args.w_upper * onesided}
+    out.update(over_upper=float((vt > up).mean()) if len(vt) else 0.0, onesided=onesided,
+               loss=out["nll"] + args.w_value * huber + args.w_upper * onesided + args.w_imit * imit)
+    return out
 
 
 def save_atomic(obj, path: str):
@@ -543,8 +820,13 @@ def train(args) -> int:
     torch.set_num_threads(args.threads)
     folder = model_dir(args)
     os.makedirs(folder, exist_ok=True)
-    stores = load_stores(args.out, ("train_atlas", "val_atlas", "train_tangles", "val_tangles"))
-    ta, tt = stores["train_atlas"], stores["train_tangles"]
+    paths = args.paths_source != "none"
+    stores = load_stores(args.out, ("train_atlas", "val_atlas") +
+                         (("train_paths", "val_paths") if paths else ("train_tangles", "val_tangles")))
+    ta, tt = stores["train_atlas"], stores["train_paths" if paths else "train_tangles"]
+    pools = path_pools(tt, args.paths_source) if paths else None
+    if args.model == "M4":
+        assert all(s.colored for s in stores.values()), "M4 needs --extract-colors first"
     n = len(ta) if args.limit_states is None else min(len(ta), args.limit_states)
     epochs = args.epochs or EPOCHS[args.model]
     hp = {"hidden": args.hidden or (32 if args.model == "M0" else 64), "layers": args.layers}
@@ -589,13 +871,26 @@ def train(args) -> int:
             d = torch.from_numpy(ta["d"][perm[s * args.batch:(s + 1) * args.batch]].astype(np.float32))
             loss = nll.mean() + args.w_value * F.smooth_l1_loss(v, d)
             if len(tt) and args.tangle_batch:
-                tidx = np.random.default_rng([args.seed, e, s]).integers(0, len(tt), args.tangle_batch)
-                Bt, _ = tt.batch(tidx)
-                _, vt = model(tensors(Bt, args.model))
+                r = np.random.default_rng([args.seed, e, s])
+                if not paths:
+                    tidx = r.integers(0, len(tt), args.tangle_batch)
+                else:
+                    n_climbs = round(args.climb_share * args.tangle_batch) if "climbs" in pools else 0
+                    tidx = np.concatenate([pools["tangles"][r.integers(0, len(pools["tangles"]),
+                                                                       args.tangle_batch - n_climbs)]] +
+                                          ([pools["climbs"][r.integers(0, len(pools["climbs"]), n_climbs)]]
+                                           if n_climbs else []))
+                Bt, tt_target = tt.batch(tidx)
+                Tt = tensors(Bt, args.model)
+                zt, vt = model(Tt)
                 up = torch.from_numpy(tt["upper"][tidx].astype(np.float32))
                 onesided = (F.relu(vt - up) ** 2).mean()
                 loss = loss + args.w_upper * onesided
                 sums["onesided"] += onesided.item()
+                if paths:
+                    imit, _ = policy_terms(zt, Tt["row_state"], torch.from_numpy(tt_target), Tt["S"])
+                    loss = loss + args.w_imit * imit.mean()
+                    sums["imit"] += imit.mean().item()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -610,22 +905,27 @@ def train(args) -> int:
         model.eval()
         val = validate(model, stores, args)
         row = {"epoch": e, "train_loss": sums["loss"] / max(1, sums["n"]), "train_top1": sums["top1"] / max(1, sums["n"]),
+               **({"train_imit": sums["imit"] / max(1, sums["n"])} if paths else {}),
                **{"val_" + k: v for k, v in val.items()}, "seconds": round(state["seconds"] + time.time() - mark[0])}
         sums = Counter()
         state["history"].append(row)
         if state["best_loss"] is None or val["loss"] < state["best_loss"]:
             state["best_loss"], state["best"] = val["loss"], copy.deepcopy(model.state_dict())
+        imit = (f"; recorded moves: val nll {val['imit_nll']:.3f}, top1 {val['imit_top1']:.3f}, "
+                f"top5 {val['imit_top5']:.3f}") if paths else ""
         print(f"  epoch {e}: train loss {row['train_loss']:.3f} top1 {row['train_top1']:.3f}; val nll {val['nll']:.3f} "
               f"top1 {val['top1']:.3f} value MAE {val['value_mae']:.3f}, tangles over the bound "
-              f"{val['over_upper']:.3f}; {time.time() - t0:.0f}s")
+              f"{val['over_upper']:.3f}{imit}; {time.time() - t0:.0f}s")
         state["epoch"] += 1
         state["step"] = 0
         save()
         last_save = time.time()
     extract_info = json.load(open(os.path.join(args.out, "extract.json"), encoding="utf-8"))
+    keys = ("batch", "tangle_batch", "lr", "w_value", "w_upper", "seed") + \
+           (("paths_source", "w_imit", "climb_share") if paths else ())
     save_atomic({"kind": args.model, "hp": hp, "state": state["best"], "history": state["history"],
                  "best_loss": state["best_loss"], "params": params, "extract": extract_info["params"],
-                 "args": {k: getattr(args, k) for k in ("batch", "tangle_batch", "lr", "w_value", "w_upper", "seed")}},
+                 "args": {k: getattr(args, k) for k in keys}},
                 os.path.join(folder, "model.pt"))
     print(f"wrote {folder}/model.pt (the epoch with the least val loss, {state['best_loss']:.3f}), "
           f"{time.time() - t0:.0f}s")
@@ -678,6 +978,20 @@ def offline(args) -> int:
                                  "over_half": float((vt[ix] > up[ix] + 0.5).mean()),
                                  "at_bound": float((up[ix] == lb[ix]).mean()),
                                  "ratio": float((vt[ix] / up[ix]).mean())} for g, ix in sorted(groups.items())}
+    vp_path = os.path.join(args.out, "val_paths.npz")
+    if os.path.exists(vp_path):
+        st = Store(vp_path)
+        pn, above, vt = evaluate_paths(model, st)
+        up, cr = st["upper"], st["crossings"]
+        groups = defaultdict(list)
+        for x in range(len(st)):
+            what = "tangles" if st["src"][x] == 0 else "climbs " + PATH_FROM[st["frm"][x]]
+            groups[f"{what} {bucket(int(cr[x]))}"].append(x)
+            groups[what].append(x)
+        report["val_paths"] = {g: {"n": len(ix), "top1": float((above[ix] == 0).mean()),
+                                   "top5": float((above[ix] < 5).mean()), "nll": float(pn[ix].mean()),
+                                   "over_half": float((vt[ix] > up[ix] + 0.5).mean()),
+                                   "ratio": float((vt[ix] / up[ix]).mean())} for g, ix in sorted(groups.items())}
     with open(os.path.join(args.out, args.name, "offline.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
     print_offline(args.name, report)
@@ -695,6 +1009,12 @@ def print_offline(name: str, report: dict):
     for g, r in report["val_tangles"].items():
         print(f"    crossings {g:8s} n {r['n']:6d}  over {100 * r.get('over_half', r['over_upper']):5.1f} %  "
               f"at bound {100 * r.get('at_bound', 0):5.1f} %  ratio {r['ratio']:.2f}")
+    if "val_paths" in report:
+        print("  val paths: the recorded move scored first (top1) or among the first 5 (top5), -log p(recorded), "
+              "and d_hat against the moves left")
+        for g, r in report["val_paths"].items():
+            print(f"    {g:26s} n {r['n']:6d}  top1 {100 * r['top1']:5.1f} %  top5 {100 * r['top5']:5.1f} %  "
+                  f"nll {r['nll']:.3f}  over {100 * r['over_half']:5.1f} %  ratio {r['ratio']:.2f}")
 
 
 # --------------------------------------------------------------------------
@@ -702,32 +1022,59 @@ def print_offline(name: str, report: dict):
 # --------------------------------------------------------------------------
 
 class Guide:
-    """A trained model as a search.Policy and search.Value."""
+    """A trained model as a search.Policy and search.Value. M4 reads the
+    coloring the search carries (colors per PD edge)."""
 
     def __init__(self, model):
         self.model, self.c_star = model.eval(), 0
+        self.colored = getattr(model, "colored", False)
 
-    def policy(self, pd, G, moves, depth):
+    def classes(self, encs, colorings):
+        if not self.colored:
+            return None
+        assert colorings is not None and all(c is not None for c in colorings), "M4 needs the coloring"
+        return [FE.color_classes(e, c) for e, c in zip(encs, colorings)]
+
+    def policy(self, pd, G, moves, depth, colors=None):
         enc = FE.encode(pd, G)
-        B = FE.collate([enc], [self.c_star], [FE.rows(enc, moves)])
+        B = FE.collate([enc], [self.c_star], [FE.rows(enc, moves)], colors=self.classes([enc], [colors]))
         with torch.inference_mode():
             return self.model(tensors(B, self.model.kind))[0].numpy()
 
-    def value(self, pds):
+    def value(self, pds, colorings=None):
         encs = [FE.encode(P) for P in pds]
-        B = FE.collate(encs, [self.c_star] * len(encs), [np.zeros((0, 3), dtype=np.int64)] * len(encs))
+        B = FE.collate(encs, [self.c_star] * len(encs), [np.zeros((0, 3), dtype=np.int64)] * len(encs),
+                       colors=self.classes(encs, colorings))
         with torch.inference_mode():
             return self.model(tensors(B, self.model.kind))[1].numpy().tolist()
 
 
-def run_search(which: str, guide: Guide, p: dict, args):
+def method_name(name: str, which: str, args) -> str:
+    """The method of a result: the model, the search, and its parameters
+    that aren't the defaults (so 8a's names stay as they were)."""
+    m = f"{name} {METHOD[which]}"
+    if which in LEVIN and args.q != Q_DEFAULT:
+        m += " qnone" if args.q is None else f" q{args.q}"
+    if which.startswith("beam") and args.width != WIDTH_DEFAULT:
+        m += f" w{args.width}"
+    return m
+
+
+def run_search(which: str, guide: Guide, p: dict, args, colors=None, quandle=None):
+    """One guided search; a colored model (M4) gets the problem's coloring,
+    which the search carries along every move."""
     pd, c, cap = to_pd(p["pd"]), p["c_star"], p["cap"]
     guide.c_star = c
-    if which == "levin":
-        return search.levin(pd, c, cap, args.budget, guide.policy, q=args.q)
-    if which == "beam":
-        return search.beam(pd, c, cap, args.budget, guide.policy, width=args.width, value=guide.value)
-    return search.astar(pd, c, cap, args.budget, tie=guide.policy)
+    paint = {"colors": colors, "quandle": quandle} if guide.colored else {}
+    if guide.colored and not pd:
+        paint = {}                    # the crossingless unknot: solved before any policy call
+    if which in LEVIN:
+        return search.levin(pd, c, cap, args.budget, guide.policy, q=args.q,
+                            value=guide.value if which == "levinv" else None, **paint)
+    if which.startswith("beam"):
+        return search.beam(pd, c, cap, args.budget, guide.policy, width=args.width,
+                           value=guide.value if which == "beam" else None, **paint)
+    return search.astar(pd, c, cap, args.budget, tie=guide.policy, **paint)
 
 
 def check_learned(p: dict, res: dict, ctx: dict, base: Optional[dict], args) -> Dict[str, bool]:
@@ -740,7 +1087,7 @@ def check_learned(p: dict, res: dict, ctx: dict, base: Optional[dict], args) -> 
 
     lab = p["label"]
     for m, r in res.items():
-        what = m.split()[-1]
+        what = r["search"]
         if r["moves"] is not None:
             P, C, sizes = bench.walk(pd, [Move(*row) for row in r["moves"]], colors, Q)
             record(bench.R_REPLAY, len(P) == r["end"] and len(sizes) - 1 == r["length"])
@@ -775,18 +1122,27 @@ def check_learned(p: dict, res: dict, ctx: dict, base: Optional[dict], args) -> 
             if dw and r["peak"] <= dw["cap"]:
                 record(bench.C_DCAP, r["length"] >= dw["moves"])
         if base is not None:
-            if what == "A*tie" and r["solved"] and base["A*"]["solved"]:
+            if what == "astar" and r["solved"] and base["A*"]["solved"]:
                 record(L_ASTAR, r["length"] == base["A*"]["length"])
-            if what == "levin" and base["BFS"]["solved"] and (args.q + 1) * base["BFS"]["expansions"] <= args.budget:
-                record(L_LEVIN, r["solved"] and r["expansions"] <= (args.q + 1) * base["BFS"]["expansions"])
+            q = r.get("q")
+            if what in LEVIN and q is not None and base["BFS"]["solved"] \
+                    and (q + 1) * base["BFS"]["expansions"] <= args.budget:
+                record(L_LEVIN, r["solved"] and r["expansions"] <= (q + 1) * base["BFS"]["expansions"])
     return out
 
 
-def result_row(F) -> dict:
+def result_row(F, which: str, args) -> dict:
     solved = F.status == "solved"
-    return {"status": F.status, "solved": solved, "end": None, "length": len(F.moves) if solved else None,
-            "peak": F.peak, "expansions": F.expansions, "generated": F.generated, "seconds": F.seconds,
-            "moves": [move_row(x) for x in F.moves] if solved else None}
+    r = {"status": F.status, "solved": solved, "end": None, "length": len(F.moves) if solved else None,
+         "peak": F.peak, "expansions": F.expansions, "generated": F.generated, "seconds": F.seconds,
+         "moves": [move_row(x) for x in F.moves] if solved else None, "search": which}
+    if which in LEVIN:
+        r["q"] = args.q
+    if which == "levinv":
+        r["evaluations"] = F.evaluations
+    if which.startswith("beam"):
+        r["width"] = args.width
+    return r
 
 
 def learned_dir(args, name: str) -> str:
@@ -807,7 +1163,10 @@ def run_bench(args) -> int:
     model = load_model(model_path(args))
     guide = Guide(model)
     searches = args.searches.split(",")
-    methods = {f"{args.name} {METHOD[s]}": s for s in searches}
+    unknown = [s for s in searches if s not in SEARCHES]
+    if unknown:
+        raise ValueError(f"unknown searches {unknown}: use {', '.join(SEARCHES)}")
+    methods = {method_name(args.name, s, args): s for s in searches}
     k, n = (int(v) for v in args.shard.split("/"))
     with open(os.path.join(args.bench, args.eval_name + ".jsonl"), encoding="utf-8") as f:
         mine = [json.loads(line) for x, line in enumerate(f) if x % n == k]
@@ -818,7 +1177,9 @@ def run_bench(args) -> int:
         mine = mine[:args.limit]
     folder = learned_dir(args, args.name)
     os.makedirs(folder, exist_ok=True)
-    out = os.path.join(folder, f"{args.eval_name}_shard{k}of{n}.jsonl")
+    # one file per shard and set of methods, so runs of other methods can write at the same time
+    tag = "_".join(sorted(m.split(" ", 1)[1].replace(" ", "-").replace("*", "s") for m in methods))
+    out = os.path.join(folder, f"{args.eval_name}_shard{k}of{n}_{tag}.jsonl")
     done = defaultdict(set)
     for r in load_learned(folder, args.eval_name):
         if r["results"] is not None:
@@ -839,7 +1200,7 @@ def run_bench(args) -> int:
                     bases[p["knot"]] = bench.invariants_of([] if p["knot"] == "0_1" else bench.KnotInfo_pd(p["knot"]))
                 res = {}
                 for m in ms:
-                    r = result_row(run_search(methods[m], guide, p, args))
+                    r = result_row(run_search(methods[m], guide, p, args, colors, Q), methods[m], args)
                     if r["solved"]:
                         r["end"] = p["c_star"]
                     res[m] = r
@@ -894,6 +1255,9 @@ def summary(args) -> int:
                 res[r["id"]][m] = x
                 if m not in learned:
                     learned.append(m)
+    if getattr(args, "methods", None):
+        keep = [m.strip() for m in args.methods.split(",")]
+        learned = [m for m in learned if m in keep]
     methods = list(SHOWN) + learned
     fams = defaultdict(list)
     for i, r in info.items():
@@ -955,6 +1319,8 @@ def summary(args) -> int:
 
 MIN31 = [(1, 5, 2, 4), (3, 1, 4, 6), (5, 3, 6, 2)]
 MIN62 = [(1, 8, 2, 9), (3, 11, 4, 10), (5, 1, 6, 12), (7, 2, 8, 3), (9, 7, 10, 6), (11, 5, 12, 4)]
+EXAMPLE_B = [(26, 8, 2, 9), (4, 12, 5, 10), (6, 25, 7, 1), (7, 2, 8, 3), (27, 4, 10, 3),
+             (12, 6, 1, 5), (9, 25, 27, 26)]                 # untangle.py's example B, 6_2, must climb
 
 
 def make_world(root: str) -> dict:
@@ -1003,10 +1369,48 @@ def make_world(root: str) -> dict:
                 q["info"]["S2_end"] = len(simplify_r3(P1).pd)
                 problems.append(q)
                 held = X.key_of(P1)
+    # climbs: example B with two kinks (9 crossings, above the atlas), down by removing them and then
+    # B's way down, which climbs to 8
+    b_path = [move_row(m) for m in search.astar(EXAMPLE_B, 6, 8, 1000).moves]
+    q62 = list(coloring_quandle(Diagram.from_pd(MIN62)))
+    for k in range(4):
+        T = tangle(EXAMPLE_B, 2, random.Random(f"world:climb:{k}"), p1=1.0, p2=0.0)
+        rows = [move_row(m) for m in T.untangle] + b_path
+        label = {"kind": "upper", "upper": len(rows), "peak": 9, "path": rows,
+                 "from": "composite" if k % 2 == 0 else "A*", "dm": None, "proof": "A*mono", "class": "plateau",
+                 "b": None, "b_min": 9, "d_within": None}
+        p = bench.problem(f"climbs/world/{k}", "climbs", "world", "6_2", None, 6, T.end, len(T.end) + 2, label,
+                          {"S2_end": None})
+        p["quandle"], p["split"] = q62, "val" if k == 3 else "train"
+        problems.append(p)
     with gzip.open(os.path.join(root, "problems.jsonl.gz"), "wt", encoding="utf-8") as f:
         for p in problems:
             f.write(json.dumps(p) + "\n")
     return {"problems": problems, "held": held}
+
+
+def cinfo_line(folder: str) -> str:
+    info = json.load(open(os.path.join(folder, "extract_colors.json"), encoding="utf-8"))
+    return ", ".join(f"{s} {r['nontrivial']}/{r['states']} colored" for s, r in info["stores"].items())
+
+
+def batch_invariant(model, store: Store, idx, atol: float = 1e-4):
+    """Each state's scores and value in a batch are the ones it gets alone."""
+    B, _ = store.batch(idx)
+    with torch.inference_mode():
+        z, v = model(tensors(B, model.kind))
+        for k, x in enumerate(idx):
+            zx, vx = model(tensors(store.batch([x])[0], model.kind))
+            assert torch.allclose(zx, z[torch.from_numpy(B.row_state == k)], atol=atol), (model.kind, x)
+            assert torch.allclose(vx, v[k:k + 1], atol=atol), (model.kind, x)
+
+
+def scores_of(model, pd, c_star: int = 0) -> np.ndarray:
+    """The sorted scores of every legal move, and the value."""
+    enc = FE.encode(pd)
+    with torch.inference_mode():
+        z, v = model(tensors(FE.collate([enc], [c_star]), model.kind))
+    return np.concatenate([np.sort(z.numpy()), v.numpy()])
 
 
 def params_of(path: str) -> List[torch.Tensor]:
@@ -1069,15 +1473,55 @@ def self_test(args) -> int:
         print(f"stores: {', '.join(f'{s} {len(stores[s])}' for s in STORES)}; a stored batch gives the "
               f"features and optimal moves of the same diagrams; {time.time() - t0:.0f}s")
 
+        # the recorded ways down (8b): each stored state's target is its recorded next move, a legal move,
+        # nothing held out is stored for training, and the tangles' states are 8a's
+        ex.per_climb = 100
+        assert extract_paths(ex) == 0
+        pinfo = json.load(open(os.path.join(wl, "extract_paths.json"), encoding="utf-8"))
+        paths = load_stores(wl, ("train_paths", "val_paths"))
+        for s, st_ in paths.items():
+            assert (st_["src"] == 0).any() and (st_["src"] == 1).any(), s
+            Bp, tp = st_.batch(np.arange(len(st_)))
+            assert tp.sum() == len(st_) and (np.bincount(Bp.row_state[tp], minlength=len(st_)) == 1).all()
+            for x in range(len(st_)):
+                p = problems[int(st_["line"][x])]
+                rows_ = p["label"]["path"]
+                P = replay(to_pd(p["pd"]), [Move(*r) for r in rows_[:int(st_["step"][x])]])[0]
+                if s == "train_paths":
+                    assert X.key_of(P) not in held_keys, "a held-out diagram among the training paths"
+                assert st_["upper"][x] == len(rows_) - st_["step"][x] and st_["crossings"][x] == len(P)
+                B1, t1 = st_.batch([x])
+                enc = FE.encode(P)
+                row = np.array([B1.kind[t1][0], B1.a[t1][0], B1.b[t1][0]])
+                assert FE.move_of(enc, row) == Move(*rows_[int(st_["step"][x])]), (s, x)
+                assert rows_of(FE.dart_features(B1)) == rows_of(FE.dart_features(FE.collate([enc], [0])))
+        t_states = {(int(a), int(b)) for a, b, c in zip(tt["line"], tt["step"], [0] * len(tt))}
+        p_states = {(int(a), int(b)) for a, b, c in zip(paths["train_paths"]["line"], paths["train_paths"]["step"],
+                                                        paths["train_paths"]["src"]) if c == 0}
+        assert t_states == p_states, "the tangles' training states are 8a's"
+        assert pinfo["skipped"].get("tangles", 0) >= 1, pinfo   # the planted held-out diagram
+        print(f"paths: {pinfo['counts']}, skipped {pinfo['skipped']}; each target is the recorded move, "
+              f"nothing held out; {time.time() - t0:.0f}s")
+
         # training: the loss goes down for every model
         base = dict(out=wl, name=None, epochs=None, batch=64, tangle_batch=16, lr=3e-3, w_value=0.5, w_upper=0.5,
                     threads=2, time_limit=600, save_every=1e9, limit_states=None, max_steps=None, seed=0,
-                    hidden=None, layers=4)
+                    hidden=None, layers=4, paths_source="none", w_imit=0.25, climb_share=0.5)
         for kind, epochs in (("M0", 3), ("M1", 4), ("M2", 4)):
             a = SimpleNamespace(**{**base, "model": kind, "epochs": epochs})
             assert train(a) == 0
             h = torch.load(os.path.join(wl, kind, "model.pt"), weights_only=False)["history"]
             assert h[-1]["train_loss"] < h[0]["train_loss"], (kind, h)
+        # imitating the recorded ways down (8b): the loss and the recorded moves' nll go down
+        for source in ("tangles", "all"):
+            a = SimpleNamespace(**{**base, "model": "M2", "name": "M2" + source, "epochs": 4, "paths_source": source})
+            assert train(a) == 0
+            h = torch.load(os.path.join(wl, "M2" + source, "model.pt"), weights_only=False)["history"]
+            assert h[-1]["train_loss"] < h[0]["train_loss"] and h[-1]["train_imit"] < h[0]["train_imit"], (source, h)
+            assert "val_imit_top1" in h[-1]
+        assert offline(SimpleNamespace(out=wl, name="M2all", threads=2)) == 0
+        rep = json.load(open(os.path.join(wl, "M2all", "offline.json"), encoding="utf-8"))
+        assert any(k.startswith("climbs") for k in rep["val_paths"]), rep["val_paths"].keys()
         # M2 fits 500 atlas states: their top-scored moves are optimal
         a = SimpleNamespace(**{**base, "model": "M2", "name": "M2fit", "epochs": 15, "limit_states": 500,
                                "tangle_batch": 0})
@@ -1086,6 +1530,65 @@ def self_test(args) -> int:
         _, ok, _ = evaluate_atlas(fit, st, np.arange(min(500, len(st))))
         assert ok.mean() >= 0.9, ok.mean()
         print(f"M2 fits 500 training states: top move optimal on {100 * ok.mean():.1f} %; {time.time() - t0:.0f}s")
+        # M3 (8b): attention sees only its own diagram, and the scores don't depend on the PD's labels
+        torch.manual_seed(0)
+        m3 = build_model("M3", hidden=32, layers=4).eval()
+        batch_invariant(m3, st, np.arange(0, len(st), max(1, len(st) // 12))[:12])
+        batch_invariant(m3, paths["train_paths"], np.arange(min(8, len(paths["train_paths"]))))
+        rng = random.Random(0)
+        for x in range(0, len(st), max(1, len(st) // 10)):
+            pd = to_pd(problems[int(st["line"][x])]["pd"])
+            assert np.allclose(scores_of(m3, X.relabeled(pd, rng)), scores_of(m3, pd), atol=1e-4), x
+        a = SimpleNamespace(**{**base, "model": "M3", "name": "M3fit", "epochs": 15, "limit_states": 500,
+                               "tangle_batch": 0})
+        assert train(a) == 0
+        fit = load_model(os.path.join(wl, "M3fit", "model.pt"))
+        _, ok, _ = evaluate_atlas(fit, st, np.arange(min(500, len(st))))
+        assert ok.mean() >= 0.9, ok.mean()
+        print(f"M3: a state's scores alone and in a batch agree, relabeling changes none, and it fits 500 "
+              f"training states ({100 * ok.mean():.1f} %); {time.time() - t0:.0f}s")
+
+        # M4 (8b): a coloring per stored state, checked; the model sees only which darts share a color
+        ex.check_share = 0.05
+        assert extract_colors(ex) == 0
+        cst = load_stores(wl, STORES + PATH_STORES)
+        assert all(s.colored for s in cst.values())
+        # the world's knots, 3_1 and 6_2, have quandles that color them non-constantly
+        assert all(s["nontrivial"].all() for s in cst.values())
+        for x in range(0, len(cst["train_atlas"]), max(1, len(cst["train_atlas"]) // 15)):
+            p = problems[int(cst["train_atlas"]["line"][x])]
+            P = to_pd(p["pd"])
+            o, n = int(cst["train_atlas"]["dart_off"][x]), int(cst["train_atlas"]["n_darts"][x])
+            cls = cst["train_atlas"]["color"][o:o + n]
+            # the classes are those of some coloring by the knot's quandle: they satisfy the crossing rules
+            enc = FE.encode(P)
+            col = {int(e): int(k) for e, k in zip(enc.edge, cls)}
+            assert cls.max() > 0 and len(col) == 2 * len(P)
+            # the over-strand keeps its color, and the under-strand keeps its own exactly when it meets
+            # its own color (1 - t is a unit mod p)
+            assert all(col[b] == col[d] and (col[a] == col[c]) == (col[a] == col[b]) for a, b, c, d in P), x
+        torch.manual_seed(0)
+        m4 = build_model("M4", hidden=32, layers=4).eval()
+        idx = np.arange(0, len(cst["train_atlas"]), max(1, len(cst["train_atlas"]) // 12))[:12]
+        batch_invariant(m4, cst["train_atlas"], idx)
+        batch_invariant(m4, cst["train_paths"], np.arange(min(8, len(cst["train_paths"]))))
+        B4, _ = cst["train_atlas"].batch(idx)
+        with torch.inference_mode():
+            colored_z = m4(tensors(B4, "M4"))[0]
+            for blk in m4.attention:
+                blk.same.copy_(torch.randn(blk.heads) * 3)
+            assert not torch.allclose(m4(tensors(B4, "M4"))[0], colored_z, atol=1e-4), "the color bias acts"
+            B4.color = np.zeros_like(B4.color)
+            const_z = m4(tensors(B4, "M4"))[0]
+            for blk in m4.attention:
+                blk.same.zero_()
+            assert torch.allclose(m4(tensors(B4, "M4"))[0], const_z, atol=1e-5), "a constant coloring: no bias"
+        a = SimpleNamespace(**{**base, "model": "M4", "name": "M4", "epochs": 4, "paths_source": "all"})
+        assert train(a) == 0
+        h = torch.load(os.path.join(wl, "M4", "model.pt"), weights_only=False)["history"]
+        assert h[-1]["train_loss"] < h[0]["train_loss"], h
+        print(f"M4: {cinfo_line(wl)}; batches agree with single states, the color bias acts on a coloring and "
+              f"not on a constant one, and it trains; {time.time() - t0:.0f}s")
         # stopping and resuming gives the same parameters as running straight through
         for name, stop in (("straight", None), ("resumed", 7)):
             a = SimpleNamespace(**{**base, "model": "M1", "name": name, "epochs": 2, "max_steps": stop})
@@ -1115,6 +1618,9 @@ def self_test(args) -> int:
                                 shard="0/1", time_limit=600, budget=300, q=4, width=8, threads=2, seed=0, limit=None)
         assert run_bench(rargs) == 0
         assert run_bench(SimpleNamespace(**{**vars(rargs), "name": "M1", "searches": "levin"})) == 0
+        # M4 searches carry the problem's coloring; every check, the coloring's included, passes
+        assert run_bench(SimpleNamespace(**{**vars(rargs), "name": "M4", "searches": "levin,levinv,beam"})) == 0
+        assert all(not r["failed"] for r in load_learned(learned_dir(rargs, "M4")))
         assert run_bench(rargs) == 0                       # nothing left to run
         rows = load_learned(learned_dir(rargs, "M2"))
         assert len(rows) == len(ev) and all(not r["failed"] for r in rows)
@@ -1122,8 +1628,44 @@ def self_test(args) -> int:
         for name in (bench.R_REPLAY, bench.X_OPT, bench.U_EXH, bench.X_EXH, L_ASTAR, L_LEVIN):
             assert name in checked, name
         solved = sum(x["solved"] for r in rows for x in r["results"].values())
+        # the variants of step 8b: their own method names, so they resume apart from the defaults
+        vargs = SimpleNamespace(**{**vars(rargs), "searches": "levinv,beamnov,levin", "q": None})
+        assert run_bench(vargs) == 0
+        assert run_bench(SimpleNamespace(**{**vars(rargs), "searches": "levinv"})) == 0
+        n_lines = len(load_learned(learned_dir(rargs, "M2")))
+        assert run_bench(vargs) == 0 and len(load_learned(learned_dir(rargs, "M2"))) == n_lines
+        have = defaultdict(set)
+        for r in load_learned(learned_dir(rargs, "M2")):
+            assert not r["failed"], r["failed"]
+            have[r["id"]].update(r["results"])
+            for m, x in r["results"].items():
+                assert x["search"] in SEARCHES and (x.get("q", 4) is None) == ("qnone" in m), (m, x.get("q"))
+            if all(x.get("q", 4) is None for x in r["results"].values() if x["search"] in LEVIN):
+                assert L_LEVIN not in r["checked"], "the (q + 1) x BFS bound is only checked with a q"
+        want = {"M2 levin", "M2 beam w8", "M2 A*tie", "M2 levin+v qnone", "M2 beam nov w8", "M2 levin qnone",
+                "M2 levin+v"}
+        assert all(v == want for v in have.values()), have
+        # each variant is the search it names: the stored results are those of direct calls
+        g2 = Guide(load_model(os.path.join(wl, "M2", "model.pt")))
+        stored = {}
+        for r in load_learned(learned_dir(rargs, "M2")):
+            for m, x in r["results"].items():
+                stored[(r["id"], m)] = x
+        for p in ev[:8]:
+            g2.c_star = p["c_star"]
+            pd_, c_, cap_ = to_pd(p["pd"]), p["c_star"], p["cap"]
+            for m, F in (("M2 levin qnone", search.levin(pd_, c_, cap_, 300, g2.policy, q=None)),
+                         ("M2 levin+v", search.levin(pd_, c_, cap_, 300, g2.policy, q=4, value=g2.value)),
+                         ("M2 beam nov w8", search.beam(pd_, c_, cap_, 300, g2.policy, width=8))):
+                x = stored[(p["id"], m)]
+                assert (x["status"], x["expansions"], x["moves"]) == \
+                       (F.status, F.expansions, [move_row(y) for y in F.moves] if F.status == "solved" else None), m
+        valued = [x["evaluations"] for r in load_learned(learned_dir(rargs, "M2")) for m, x in r["results"].items()
+                  if x["search"] == "levinv"]
+        assert valued and max(valued) > 0, valued
         assert summary(SimpleNamespace(out=wl, bench=wb, eval_name="eval")) == 0
         print(f"bench: {len(ev)} problems, {solved} of {3 * len(ev)} guided runs solved, every check passed; "
+              f"the variants (levin+v, beam without value, q none) run and resume under their own names; "
               f"{time.time() - t0:.0f}s")
 
         # corruptions, each caught by its check
@@ -1177,7 +1719,7 @@ def self_test(args) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group(required=True)
-    for m in ("extract", "train", "offline", "bench", "summary", "self_test"):
+    for m in ("extract", "extract_paths", "extract_colors", "train", "offline", "bench", "summary", "self_test"):
         mode.add_argument("--" + m.replace("_", "-"), action="store_true", dest="do_" + m)
     ap.add_argument("--bench-dir", dest="bench", default="data/bench")
     ap.add_argument("--out", default="data/learn")
@@ -1188,10 +1730,12 @@ def main() -> int:
     ap.add_argument("--per-val", type=int, default=1500)
     ap.add_argument("--per-eval", type=int, default=1000)
     ap.add_argument("--per-path", type=int, default=4)
+    ap.add_argument("--per-climb", type=int, default=12, help="--extract-paths: diagrams along each climb's path")
+    ap.add_argument("--redo", action="store_true", help="--extract-colors: redo the stores already colored")
     ap.add_argument("--check-share", type=float, default=0.015, help="atlas states whose optimal moves are applied")
     ap.add_argument("--path-share", type=float, default=0.05, help="tangle paths replayed to the end")
     # train
-    ap.add_argument("--model", choices=("M0", "M1", "M2"))
+    ap.add_argument("--model", choices=MODELS)
     ap.add_argument("--name", default=None, help="the model's folder in --out (default: --model)")
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--batch", type=int, default=256)
@@ -1199,6 +1743,11 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--w-value", type=float, default=0.5)
     ap.add_argument("--w-upper", type=float, default=0.5)
+    ap.add_argument("--paths-source", choices=("none", "tangles", "all"), default="none",
+                    help="imitate the recorded next moves of the tangles' (and climbs') ways down "
+                         "(train_paths.npz, from --extract-paths); none: 8a's value-only tangles")
+    ap.add_argument("--w-imit", type=float, default=0.25)
+    ap.add_argument("--climb-share", type=float, default=0.5, help="of the paths batch, with --paths-source all")
     ap.add_argument("--hidden", type=int, default=None)
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--threads", type=int, default=None)
@@ -1207,14 +1756,17 @@ def main() -> int:
     ap.add_argument("--limit-states", type=int, default=None)
     ap.add_argument("--max-steps", type=int, default=None)
     # bench
-    ap.add_argument("--searches", default="levin")
+    ap.add_argument("--searches", default="levin", help="among " + ", ".join(SEARCHES) + ", separated by ','")
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--budget", type=int, default=1000)
-    ap.add_argument("--q", type=int, default=4)
-    ap.add_argument("--width", type=int, default=16)
+    ap.add_argument("--q", type=lambda s: None if s.lower() == "none" else int(s), default=Q_DEFAULT,
+                    help="levin: one breadth-first expansion after every q guided ones ('none': never)")
+    ap.add_argument("--width", type=int, default=WIDTH_DEFAULT)
     ap.add_argument("--limit", type=int, default=None, help="only the first N problems of the shard")
     ap.add_argument("--families", default=None,
                     help="only the problems whose family starts with one of these, separated by ';'")
+    ap.add_argument("--methods", default=None,
+                    help="--summary: only these guided methods, e.g. 'M2 levin,M2 levin+v', separated by ','")
     args = ap.parse_args()
     if args.threads is None:
         args.threads = 1 if args.do_bench else 2
@@ -1222,6 +1774,10 @@ def main() -> int:
         return self_test(args)
     if args.do_extract:
         return extract(args)
+    if args.do_extract_paths:
+        return extract_paths(args)
+    if args.do_extract_colors:
+        return extract_colors(args)
     if args.do_train:
         if not args.model:
             ap.error("--train needs --model")
