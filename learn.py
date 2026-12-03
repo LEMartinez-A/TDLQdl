@@ -63,6 +63,16 @@ move. And two against bench.py's own results on the same problem: A*tie
 takes as many moves as A* when both solve, and levin solves within (q + 1)
 times the expansions of BFS when BFS solved.
 
+Expert iteration (step 9): a round k searches with a model the train and val
+problems that no earlier round solved (--collect, by default the hard unknots
+and the climbs, whose recorded ways down are none or loose), with the bench's
+searches, budget and cap; --extract-found --round k writes
+{train,val}_paths_r<k>.npz, the recorded ways down plus the shortest path
+found per problem in the rounds before k, where it is the only one or shorter
+than the recorded one (whose states it then replaces), skipping every diagram
+that is a problem outside train; --train --paths-round k imitates them
+(--found-share of the paths batch). --found-summary reports the rounds.
+
 Needs the venv with torch (requirements.txt). Run from TDLQdl/:
     .venv/Scripts/python -B learn.py --self-test
 """
@@ -122,6 +132,8 @@ E_STEP = "extract: the stored row of each recorded move is a legal move and give
 E_ALIGN = "colors: each state's darts, encoded again from its diagram, are the stored ones"
 E_COLOR = "colors: a sampled state's coloring is a coloring of its diagram by its knot's quandle"
 E_NONTRIV = "colors: every state of a knot whose quandle colors it non-constantly is so colored"
+E_ONE = "extract: a problem's states are all recorded or all found"
+F_SOLVED = "found: a path stored as found replays to c* within the cap, with its length, peak and invariants"
 L_ASTAR = "learned: A*tie takes as many moves as A* when both solve"
 L_LEVIN = "learned: levin solves within (q + 1) x the expansions of BFS when BFS solved"
 
@@ -386,12 +398,21 @@ def extract(args) -> int:
 PATH_SOURCES = ("tangles", "climbs")
 PATH_FROM = ("tangle", "A*", "composite", "walk")
 PATH_STORES = ("train_paths", "val_paths")
+SRC_FOUND = 2                                      # src of a state along a path --collect found
+FOUND_SOURCES = ("tangles", "climbs", "unknots", "advisor", "traces")
 
 
-def extract_paths(args) -> int:
+def extract_paths(args, rnd: Optional[int] = None) -> int:
     """train_paths.npz and val_paths.npz: diagrams along the recorded ways
     down of the train and val tangles and climbs, each with the row of its
-    recorded next move (to imitate) and the moves left (an upper bound on d)."""
+    recorded next move (to imitate) and the moves left (an upper bound on d).
+
+    With rnd (--extract-found --round k): {train,val}_paths_r<k>.npz, the same
+    states plus those along the paths --collect found in the rounds before k:
+    the shortest per problem, used where the problem has no recorded way down
+    or a longer one, whose recorded states it then replaces. Every diagram of a
+    found path but its end is stored, with src SRC_FOUND, frm its round and
+    source the problem's source; the train ones skip the held-out diagrams too."""
     t0 = time.time()
     path = os.path.join(args.bench, "problems.jsonl.gz")
     os.makedirs(args.out, exist_ok=True)
@@ -400,52 +421,83 @@ def extract_paths(args) -> int:
         if p["split"] != "train":
             held.add(problem_key(p))
     print(f"{len(held)} held out, {time.time() - t0:.0f}s")
+    found = {}
+    if rnd is not None:
+        found = best_found([r for r in load_found(found_dir(args)) if r["round"] < rnd])
+        print(f"{len(found)} problems with a path found before round {rnd}")
+    suffix = "" if rnd is None else f"_r{rnd}"
     writers = {s: Writer(moves=True) for s in ("train_paths", "val_paths")}
     checks = {E_PATH: True, E_STEP: True}       # the held-out filter is recomputed by the self-test
     rng = random.Random(f"{args.seed}:learn:paths")
     skipped, counts, path_checks = Counter(), Counter(), Counter()
+    used = Counter()
     for line, p in enumerate(bench.read_problems(path)):
-        if p["source"] not in PATH_SOURCES or p["split"] not in ("train", "val") or p["label"]["kind"] != "upper":
+        if p["split"] not in ("train", "val"):
             continue
+        recorded = p["source"] in PATH_SOURCES and p["label"]["kind"] == "upper"
+        f = found.get(line)
+        if not recorded and f is None:
+            continue
+        assert f is None or f["id"] == p["id"], ("a found line names another problem", line, f["id"])
+        full = rng.random() < args.path_share if recorded else False   # the draws of the recorded paths alone
         store = p["split"] + "_paths"
-        rows_ = p["label"]["path"]
-        L = len(rows_)
-        if p["source"] == "tangles":
-            # the same diagrams as 8a's tangle stores
-            chosen = set(sorted(range(L), key=lambda x: unit(f"learn:{p['id']}:{x}"))[:args.per_path])
-            src, frm, steps = 0, 0, p["info"]["steps"]
+        if f is not None and (not recorded or f["length"] < p["label"]["upper"]):
+            rows_ = f["path"]
+            L = len(rows_)
+            chosen, full = set(range(L)), True
+            src, frm, steps, what = SRC_FOUND, f["round"], 0, "found " + p["source"]
+            used[(store, p["source"], "replaces" if recorded else "new")] += 1
         else:
-            chosen = set(sorted(range(L), key=lambda x: unit(f"learn:{p['id']}:{x}"))[:args.per_climb])
-            src, frm, steps = 1, PATH_FROM.index(p["label"]["from"]), 0
-        full = rng.random() < args.path_share
+            rows_ = p["label"]["path"]
+            L = len(rows_)
+            what = p["source"]
+            if p["source"] == "tangles":
+                # the same diagrams as 8a's tangle stores
+                chosen = set(sorted(range(L), key=lambda x: unit(f"learn:{p['id']}:{x}"))[:args.per_path])
+                src, frm, steps = 0, 0, p["info"]["steps"]
+            else:
+                chosen = set(sorted(range(L), key=lambda x: unit(f"learn:{p['id']}:{x}"))[:args.per_climb])
+                src, frm, steps = 1, PATH_FROM.index(p["label"]["from"]), 0
+        extra = {} if rnd is None else {"source": FOUND_SOURCES.index(p["source"])}
         last = L if full else max(chosen)
         P = to_pd(p["pd"])
         for x in range(last + 1):
             if x in chosen:
                 if store == "train_paths" and X.key_of(P) in held:
-                    skipped[p["source"]] += 1
+                    skipped[what] += 1
                 else:
                     enc = FE.encode(P)
                     m = Move(*rows_[x])
                     R = FE.rows(enc, [m])
                     checks[E_STEP] &= FE.move_of(enc, R[0]) == m and tuple(R[0]) in set(map(tuple, FE.table(enc)))
                     writers[store].add(enc, R, line=line, step=x, crossings=len(P), c_star=p["c_star"],
-                                       upper=L - x, src=src, frm=frm, steps=steps)
-                    counts[(store, p["source"])] += 1
+                                       upper=L - x, src=src, frm=frm, steps=steps, **extra)
+                    counts[(store, what)] += 1
             if x < L:
                 P = apply(P, Move(*rows_[x]))[0]
         if full:
             checks[E_PATH] &= len(P) == p["c_star"]
-            path_checks[p["source"]] += 1
+            path_checks[what] += 1
+    if rnd is not None:
+        # a problem's states are all recorded or all found
+        checks[E_ONE] = True
+        for w in writers.values():
+            kinds = defaultdict(set)
+            for line, src in zip(w.s["line"], w.s["src"]):
+                kinds[line].add(src == SRC_FOUND)
+            checks[E_ONE] &= all(len(k) == 1 for k in kinds.values())
     for s, w in writers.items():
-        w.save(os.path.join(args.out, s + ".npz"))
+        w.save(os.path.join(args.out, s + suffix + ".npz"))
     print(f"encoded {dict((f'{a} {b}', n) for (a, b), n in counts.items())}, skipped held-out diagrams "
           f"along train paths {dict(skipped)}, {time.time() - t0:.0f}s")
     summary = {"held": len(held), "counts": {f"{a} {b}": n for (a, b), n in counts.items()},
                "skipped": dict(skipped), "paths_checked": dict(path_checks),
                "params": {k: getattr(args, k) for k in ("per_path", "per_climb", "path_share", "seed")},
                "checks": checks, "passed": all(checks.values()), "seconds": round(time.time() - t0)}
-    with open(os.path.join(args.out, "extract_paths.json"), "w", encoding="utf-8") as f:
+    if rnd is not None:
+        summary.update(round=rnd, found_used={" ".join(k): n for k, n in used.items()})
+        print(f"found paths used: {summary['found_used']}")
+    with open(os.path.join(args.out, f"extract_paths{suffix}.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=1)
     for name, ok in checks.items():
         print(f"  {name:75s} {'ok' if ok else 'FAILED'}")
@@ -778,12 +830,20 @@ def evaluate_paths(model, store: Store, idx=None, chunk: int = 256):
 
 
 def path_pools(store: Store, source: str) -> Dict[str, np.ndarray]:
-    """The states of a paths store to imitate, per source."""
+    """The states of a paths store to imitate, per source; a round's store
+    (--extract-found) also has those along the paths found, last."""
     src = store["src"]
     pools = {"tangles": np.flatnonzero(src == 0)}
     if source == "all":
         pools["climbs"] = np.flatnonzero(src == 1)
+    if (src == SRC_FOUND).any():
+        pools["found"] = np.flatnonzero(src == SRC_FOUND)
     return pools
+
+
+def paths_suffix(args) -> str:
+    r = getattr(args, "paths_round", None)
+    return "" if r is None else f"_r{r}"
 
 
 def validate(model, stores, args) -> dict:
@@ -799,11 +859,15 @@ def validate(model, stores, args) -> dict:
         imit = 0.0
     else:
         vp = stores["val_paths"]
-        idx = np.concatenate(list(path_pools(vp, args.paths_source).values()))
+        pools = path_pools(vp, args.paths_source)
+        idx = np.concatenate(list(pools.values()))
         pn, above, vt = evaluate_paths(model, vp, idx)
         up = vp["upper"][idx].astype(np.float32)
         imit = float(pn.mean())
         out.update(imit_nll=imit, imit_top1=float((above == 0).mean()), imit_top5=float((above < 5).mean()))
+        if "found" in pools:
+            nf = len(pools["found"])          # the last pool
+            out.update(imit_nll_found=float(pn[-nf:].mean()), imit_top1_found=float((above[-nf:] == 0).mean()))
     onesided = float((np.maximum(vt - up, 0) ** 2).mean()) if len(vt) else 0.0
     out.update(over_upper=float((vt > up).mean()) if len(vt) else 0.0, onesided=onesided,
                loss=out["nll"] + args.w_value * huber + args.w_upper * onesided + args.w_imit * imit)
@@ -821,10 +885,13 @@ def train(args) -> int:
     folder = model_dir(args)
     os.makedirs(folder, exist_ok=True)
     paths = args.paths_source != "none"
-    stores = load_stores(args.out, ("train_atlas", "val_atlas") +
-                         (("train_paths", "val_paths") if paths else ("train_tangles", "val_tangles")))
+    stores = load_stores(args.out, ("train_atlas", "val_atlas") + (() if paths else ("train_tangles", "val_tangles")))
+    if paths:
+        for s in ("train_paths", "val_paths"):     # a round's stores with --paths-round (step 9)
+            stores[s] = Store(os.path.join(args.out, s + paths_suffix(args) + ".npz"))
     ta, tt = stores["train_atlas"], stores["train_paths" if paths else "train_tangles"]
     pools = path_pools(tt, args.paths_source) if paths else None
+    found_share = getattr(args, "found_share", 0.0) if paths else 0.0
     if args.model == "M4":
         assert all(s.colored for s in stores.values()), "M4 needs --extract-colors first"
     n = len(ta) if args.limit_states is None else min(len(ta), args.limit_states)
@@ -876,10 +943,13 @@ def train(args) -> int:
                     tidx = r.integers(0, len(tt), args.tangle_batch)
                 else:
                     n_climbs = round(args.climb_share * args.tangle_batch) if "climbs" in pools else 0
+                    n_found = round(found_share * args.tangle_batch) if "found" in pools else 0
                     tidx = np.concatenate([pools["tangles"][r.integers(0, len(pools["tangles"]),
-                                                                       args.tangle_batch - n_climbs)]] +
+                                                                       args.tangle_batch - n_climbs - n_found)]] +
                                           ([pools["climbs"][r.integers(0, len(pools["climbs"]), n_climbs)]]
-                                           if n_climbs else []))
+                                           if n_climbs else []) +
+                                          ([pools["found"][r.integers(0, len(pools["found"]), n_found)]]
+                                           if n_found else []))
                 Bt, tt_target = tt.batch(tidx)
                 Tt = tensors(Bt, args.model)
                 zt, vt = model(Tt)
@@ -891,6 +961,8 @@ def train(args) -> int:
                     imit, _ = policy_terms(zt, Tt["row_state"], torch.from_numpy(tt_target), Tt["S"])
                     loss = loss + args.w_imit * imit.mean()
                     sums["imit"] += imit.mean().item()
+                    if n_found:
+                        sums["imit_found"] += imit[-n_found:].mean().item()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -906,6 +978,7 @@ def train(args) -> int:
         val = validate(model, stores, args)
         row = {"epoch": e, "train_loss": sums["loss"] / max(1, sums["n"]), "train_top1": sums["top1"] / max(1, sums["n"]),
                **({"train_imit": sums["imit"] / max(1, sums["n"])} if paths else {}),
+               **({"train_imit_found": sums["imit_found"] / max(1, sums["n"])} if paths and found_share else {}),
                **{"val_" + k: v for k, v in val.items()}, "seconds": round(state["seconds"] + time.time() - mark[0])}
         sums = Counter()
         state["history"].append(row)
@@ -913,6 +986,8 @@ def train(args) -> int:
             state["best_loss"], state["best"] = val["loss"], copy.deepcopy(model.state_dict())
         imit = (f"; recorded moves: val nll {val['imit_nll']:.3f}, top1 {val['imit_top1']:.3f}, "
                 f"top5 {val['imit_top5']:.3f}") if paths else ""
+        if "imit_nll_found" in val:
+            imit += f"; found: val nll {val['imit_nll_found']:.3f}, top1 {val['imit_top1_found']:.3f}"
         print(f"  epoch {e}: train loss {row['train_loss']:.3f} top1 {row['train_top1']:.3f}; val nll {val['nll']:.3f} "
               f"top1 {val['top1']:.3f} value MAE {val['value_mae']:.3f}, tangles over the bound "
               f"{val['over_upper']:.3f}{imit}; {time.time() - t0:.0f}s")
@@ -922,7 +997,8 @@ def train(args) -> int:
         last_save = time.time()
     extract_info = json.load(open(os.path.join(args.out, "extract.json"), encoding="utf-8"))
     keys = ("batch", "tangle_batch", "lr", "w_value", "w_upper", "seed") + \
-           (("paths_source", "w_imit", "climb_share") if paths else ())
+           (("paths_source", "w_imit", "climb_share") if paths else ()) + \
+           (("paths_round", "found_share") if getattr(args, "paths_round", None) is not None else ())
     save_atomic({"kind": args.model, "hp": hp, "state": state["best"], "history": state["history"],
                  "best_loss": state["best_loss"], "params": params, "extract": extract_info["params"],
                  "args": {k: getattr(args, k) for k in keys}},
@@ -978,14 +1054,15 @@ def offline(args) -> int:
                                  "over_half": float((vt[ix] > up[ix] + 0.5).mean()),
                                  "at_bound": float((up[ix] == lb[ix]).mean()),
                                  "ratio": float((vt[ix] / up[ix]).mean())} for g, ix in sorted(groups.items())}
-    vp_path = os.path.join(args.out, "val_paths.npz")
+    vp_path = os.path.join(args.out, "val_paths" + paths_suffix(args) + ".npz")
     if os.path.exists(vp_path):
         st = Store(vp_path)
         pn, above, vt = evaluate_paths(model, st)
         up, cr = st["upper"], st["crossings"]
         groups = defaultdict(list)
         for x in range(len(st)):
-            what = "tangles" if st["src"][x] == 0 else "climbs " + PATH_FROM[st["frm"][x]]
+            what = "tangles" if st["src"][x] == 0 else "climbs " + PATH_FROM[st["frm"][x]] if st["src"][x] == 1 \
+                else "found " + FOUND_SOURCES[st["source"][x]]
             groups[f"{what} {bucket(int(cr[x]))}"].append(x)
             groups[what].append(x)
         report["val_paths"] = {g: {"n": len(ix), "top1": float((above[ix] == 0).mean()),
@@ -1228,6 +1305,186 @@ def run_bench(args) -> int:
 
 
 # --------------------------------------------------------------------------
+# expert iteration (step 9): --collect, --extract-found, --found-summary
+# --------------------------------------------------------------------------
+
+def found_dir(args) -> str:
+    return os.path.join(args.out, "exit")
+
+
+def load_found(folder: str) -> list:
+    """Every line --collect wrote, the earlier rounds first."""
+    rows = []
+    for f in sorted(glob.glob(os.path.join(folder, "found_r*_shard*.jsonl"))):
+        with open(f, encoding="utf-8") as g:
+            rows += [json.loads(line) for line in g]
+    return sorted(rows, key=lambda r: r["round"])
+
+
+def best_found(rows) -> Dict[int, dict]:
+    """Per problem (its line in the problems file), the shortest path found;
+    on a tie, the one of the earliest round."""
+    best = {}
+    for r in rows:
+        if r["solved"] and (r["line"] not in best or r["length"] < best[r["line"]]["length"]):
+            best[r["line"]] = r
+    return best
+
+
+def collect_problems(args) -> list:
+    """(line, problem) for the problems of --collect-sources in
+    --collect-splits, in the order of the problems file."""
+    sources, splits = set(args.collect_sources.split(",")), set(args.collect_splits.split(","))
+    out = []
+    with gzip.open(os.path.join(args.bench, "problems.jsonl.gz"), "rt", encoding="utf-8") as f:
+        for line, text in enumerate(f):
+            if text.startswith('{"id": "atlas/'):      # most of the file, and never collected
+                continue
+            p = json.loads(text)
+            if p["source"] in sources and p["split"] in splits:
+                out.append((line, p))
+    return out
+
+
+def check_found(p: dict, row: dict, ctx: dict) -> Dict[str, bool]:
+    """The path a --collect line stores, replayed on its own: a solved line's
+    path takes the diagram to c* within the cap with a valid coloring and the
+    knot's invariants, in the moves and up to the peak it reports; an
+    unsolved line stores none."""
+    if not row["solved"] or row["path"] is None:
+        return {F_SOLVED: not row["solved"] and row["path"] is None}
+    P, C, sizes = bench.walk(ctx["pd"], [Move(*m) for m in row["path"]], ctx["colors"], ctx["Q"])
+    return {F_SOLVED: len(P) == p["c_star"] and len(sizes) - 1 == row["length"] and max(sizes) == row["peak"]
+            and max(sizes) <= p["cap"] and bench.is_coloring(P, C, ctx["Q"])
+            and bench.invariants_of(P) == ctx["base"]}
+
+
+def collect(args) -> int:
+    """Round --round of expert iteration: the model --name searches the
+    problems of --collect-sources in --collect-splits that no earlier round
+    solved, with each of --collect-searches in turn until one solves; one line
+    per problem in data/learn/exit/found_r<round>_shard<K>of<N>.jsonl, checked
+    as --bench checks its results, and the stored path replayed on its own.
+    Resumes by id over the round's files; exit code 3 when time runs out."""
+    t0 = time.time()
+    torch.set_num_threads(args.threads)
+    guide = Guide(load_model(model_path(args)))
+    searches = args.collect_searches.split(",")
+    unknown = [s for s in searches if s not in SEARCHES]
+    if unknown:
+        raise ValueError(f"unknown searches {unknown}: use {', '.join(SEARCHES)}")
+    methods = {method_name(args.name, s, args): s for s in searches}
+    k, n = (int(v) for v in args.shard.split("/"))
+    folder = found_dir(args)
+    os.makedirs(folder, exist_ok=True)
+    earlier = load_found(folder)
+    solved_before = {r["id"] for r in earlier if r["round"] < args.round and r["solved"]}
+    done = {r["id"] for r in earlier if r["round"] == args.round}
+    mine = [lp for x, lp in enumerate(collect_problems(args)) if x % n == k]
+    todo = [(line, p) for line, p in mine if p["id"] not in solved_before and p["id"] not in done]
+    if args.limit is not None:
+        todo = todo[:args.limit]
+    out = os.path.join(folder, f"found_r{args.round}_shard{k}of{n}.jsonl")
+    print(f"round {args.round}, shard {k}/{n}: {len(mine)} problems, {sum(p['id'] in solved_before for _, p in mine)} "
+          f"solved by an earlier round, {len(todo)} to search ({', '.join(methods)}), {time.time() - t0:.0f}s")
+    bases, failed, ran, solved = {}, Counter(), 0, 0
+    with open(out, "a", encoding="utf-8") as f:
+        for line, p in todo:
+            if time.time() - t0 > args.time_limit:
+                break
+            lab = p["label"]
+            row = {"id": p["id"], "line": line, "split": p["split"], "source": p["source"], "family": bench.family(p),
+                   "knot": p["knot"], "c_star": p["c_star"], "crossings": p["crossings"], "cap": p["cap"],
+                   "upper": lab.get("upper"), "from": lab.get("from"), "round": args.round, "model": args.name,
+                   "budget": args.budget, "width": args.width, "q": args.q}
+            try:
+                qt, Q, colors = bench.coloring(p, args.seed)
+                if p["knot"] not in bases:
+                    bases[p["knot"]] = bench.invariants_of([] if p["knot"] == "0_1" else bench.KnotInfo_pd(p["knot"]))
+                res = {}
+                for m, which in methods.items():
+                    r = result_row(run_search(which, guide, p, args, colors, Q), which, args)
+                    if r["solved"]:
+                        r["end"] = p["c_star"]
+                    res[m] = r
+                    if r["solved"]:
+                        break
+                first = next((m for m, r in res.items() if r["solved"]), None)
+                row.update(searches={m: {x: r[x] for x in ("status", "expansions", "seconds", "length", "peak")}
+                                     for m, r in res.items()},
+                           solved=first is not None, by=first, path=res[first]["moves"] if first else None,
+                           length=res[first]["length"] if first else None, peak=res[first]["peak"] if first else None)
+                ctx = {"pd": to_pd(p["pd"]), "colors": colors, "Q": Q, "base": bases[p["knot"]]}
+                results = check_learned(p, res, ctx, None, args)
+                results.update(check_found(p, row, ctx))
+            except Exception as exc:
+                row.update(searches=None, solved=False, by=None, path=None, length=None, peak=None)
+                results = {"raised: " + repr(exc)[:200]: False}
+            bad = [name for name, ok in results.items() if not ok]
+            failed.update(bad)
+            row.update(checked=sorted(results), failed=bad)
+            f.write(json.dumps(row) + "\n")
+            f.flush()
+            ran += 1
+            solved += row["solved"]
+    left = len(todo) - ran
+    print(f"  searched {ran} problems, solved {solved}, in {time.time() - t0:.0f}s" +
+          (f", {left} left: run it again" if left else ""))
+    for name, x in failed.items():
+        print(f"  FAILED {x} times: {name}")
+    if failed:
+        return 1
+    return INCOMPLETE if left else 0
+
+
+def found_summary(args) -> int:
+    """Per round of --collect: what was searched and solved, per source,
+    split and size, by which search, how long the paths are against the
+    recorded ones and how high they climb; and the check counts."""
+    rows = load_found(found_dir(args))
+    if not rows:
+        print("no --collect lines yet")
+        return 0
+    solved_ids, failed, checked = set(), Counter(), Counter()
+    for k in sorted({r["round"] for r in rows}):
+        rk = [r for r in rows if r["round"] == k]
+        print(f"\nround {k} (model {', '.join(sorted({r['model'] for r in rk}))}): {len(rk)} problems searched")
+        groups = defaultdict(list)
+        for r in rk:
+            groups[(r["source"], r["split"])].append(r)
+        for (source, split), g in sorted(groups.items()):
+            s = [r for r in g if r["solved"]]
+            by = Counter(r["by"] for r in s)
+            climb = [r["peak"] - r["crossings"] for r in s]
+            secs = [sum(x["seconds"] for x in r["searches"].values()) for r in g if r["searches"]]
+            print(f"  {source:8s} {split:5s} solved {len(s):5d} of {len(g):5d} ({100 * len(s) / len(g):5.1f} %), "
+                  f"by {dict(by)}; length median {np.median([r['length'] for r in s]) if s else 0:.0f}, climbs "
+                  f"{Counter(climb).most_common(4)}; seconds median {np.median(secs) if secs else 0:.1f}, "
+                  f"sum {sum(secs) / 3600:.1f} h")
+            sizes = defaultdict(lambda: [0, 0])
+            for r in g:
+                b = r["crossings"] // 5 * 5
+                sizes[b][0] += r["solved"]
+                sizes[b][1] += 1
+            print("      by crossings: " + ", ".join(f"{b}-{b + 4}: {a}/{t}" for b, (a, t) in sorted(sizes.items())))
+            up = [(r["length"], r["upper"]) for r in s if r["upper"]]
+            if up:
+                print(f"      against the recorded way down ({len(up)}): length / recorded "
+                      f"{np.mean([a / b for a, b in up]):.2f}, shorter in {sum(a < b for a, b in up)}, "
+                      f"longer in {sum(a > b for a, b in up)}")
+        new = {r["id"] for r in rk if r["solved"]} - solved_ids
+        solved_ids |= new
+        print(f"  newly solved {len(new)}; solved by some round so far {len(solved_ids)}")
+        for r in rk:
+            checked.update(r["checked"])
+            failed.update(r["failed"])
+    print("\nchecks:")
+    for name in sorted(set(checked) | set(failed)):
+        print(f"  {name:100s} {checked[name] - failed[name]}/{checked[name]}" + (" FAILED" if failed[name] else ""))
+    return 1 if failed else 0
+
+
+# --------------------------------------------------------------------------
 # --summary
 # --------------------------------------------------------------------------
 
@@ -1380,7 +1637,7 @@ def make_world(root: str) -> dict:
                  "from": "composite" if k % 2 == 0 else "A*", "dm": None, "proof": "A*mono", "class": "plateau",
                  "b": None, "b_min": 9, "d_within": None}
         p = bench.problem(f"climbs/world/{k}", "climbs", "world", "6_2", None, 6, T.end, len(T.end) + 2, label,
-                          {"S2_end": None})
+                          {"S2_end": None, "class": "plateau"})
         p["quandle"], p["split"] = q62, "val" if k == 3 else "train"
         problems.append(p)
     with gzip.open(os.path.join(root, "problems.jsonl.gz"), "wt", encoding="utf-8") as f:
@@ -1708,6 +1965,118 @@ def self_test(args) -> int:
         assert not checks_of(p, res)[bench.U_EXH]
         print("corruptions caught: a path without its last move, a wrong peak, A*tie longer than d, "
               "levin exhausted on a tangle")
+
+        # expert iteration (step 9). --collect: round 0 searches 12 of the train and val tangles and climbs;
+        # round 1, with a budget of 4, the other 12, solving few; round 2 exactly what neither solved. Every check
+        # passes, and a second run of a round has nothing left
+        cargs = SimpleNamespace(out=wl, bench=wb, name="M2all", round=0, shard="0/1", time_limit=600,
+                                collect_sources="tangles,climbs", collect_splits="train,val",
+                                collect_searches="beamnov,beam", budget=300, q=4, width=8, threads=2, seed=0, limit=12)
+        targets = {p["id"] for p in problems if p["source"] in ("tangles", "climbs") and p["split"] in ("train", "val")}
+        by_round = lambda k: [r for r in load_found(found_dir(cargs)) if r["round"] == k]
+        assert collect(cargs) == 0
+        r0 = by_round(0)
+        assert len(r0) == 12 and all(r["solved"] for r in r0)
+        assert collect(SimpleNamespace(**{**vars(cargs), "round": 1, "budget": 4, "limit": None})) == 0
+        r1 = by_round(1)
+        assert {r["id"] for r in r1} == targets - {r["id"] for r in r0}, "round 1 skips what round 0 solved"
+        assert any(not r["solved"] for r in r1)
+        r2args = SimpleNamespace(**{**vars(cargs), "round": 2, "limit": None})
+        assert collect(r2args) == 0
+        r2 = by_round(2)
+        assert {r["id"] for r in r2} == targets - {r["id"] for r in r0 + r1 if r["solved"]} and r2
+        assert collect(r2args) == 0 and len(by_round(2)) == len(r2), "resumes: nothing left"
+        for r in r0 + r1 + r2:
+            assert not r["failed"] and F_SOLVED in r["checked"] and (r["path"] is not None) == r["solved"], r
+        assert found_summary(cargs) == 0
+        # a stored path is replayed on its own: without its last move, or missing, it fails
+        allp = {p["id"]: p for p in problems}
+        row = next(r for r in r0 if r["solved"] and r["length"] >= 2)
+        p = allp[row["id"]]
+        qt, Q, colors = bench.coloring(p, 0)
+        ctx = {"pd": to_pd(p["pd"]), "colors": colors, "Q": Q, "base": bench.invariants_of(bench.KnotInfo_pd(p["knot"]))}
+        assert check_found(p, row, ctx)[F_SOLVED]
+        assert not check_found(p, {**row, "path": row["path"][:-1]}, ctx)[F_SOLVED]
+        assert not check_found(p, {**row, "path": None}, ctx)[F_SOLVED]          # "solved" with no path
+        print(f"collect: round 0 solved {sum(r['solved'] for r in r0)} of {len(r0)}, round 1 (budget 4) "
+              f"{sum(r['solved'] for r in r1)} of the {len(r1)} others, round 2 searched the {len(r2)} left; every "
+              f"check passed, it resumes, and a stored path missing a move or missing altogether is caught; "
+              f"{time.time() - t0:.0f}s")
+
+        # --extract-found: plant, in a round before 0, two paths of a train tangle: A*'s, shorter than the
+        # recorded one, and the same with a kink added and removed at the end; and a test problem on A*'s way
+        lines = {p["id"]: x for x, p in enumerate(problems)}
+        for p in problems:
+            if p["source"] == "tangles" and p["split"] == "train":
+                Fa = search.astar(to_pd(p["pd"]), p["c_star"], p["cap"], 5000)
+                if Fa.status == "solved" and 3 <= len(Fa.moves) < p["label"]["upper"]:
+                    break
+        else:
+            raise AssertionError("no train tangle where A* beats the recorded way down")
+        short = [move_row(m) for m in Fa.moves]
+        E = replay(to_pd(p["pd"]), Fa.moves)[0]
+        kink = Move("R1+", 0, 0, sign=1)
+        E2 = apply(E, kink)[0]
+        long_ = short + [move_row(kink), move_row(next(m for m in legal_moves(E2) if m.kind == "R1-"))]
+        planted = [{"id": p["id"], "line": lines[p["id"]], "round": -1, "solved": True, "path": rows_,
+                    "length": len(rows_), "peak": Fa.peak} for rows_ in (long_, short)]
+        with open(os.path.join(found_dir(cargs), "found_r-1_shard0of1.jsonl"), "w", encoding="utf-8") as f:
+            for r in planted:
+                f.write(json.dumps(r) + "\n")
+        P1 = apply(to_pd(p["pd"]), Fa.moves[0])[0]
+        q = bench.problem("tangles/world/held9", "tangles", "world", p["knot"], None, p["c_star"], P1, len(P1) + 2,
+                          {"kind": "none"}, {"steps": 6, "S2_end": None})
+        q["quandle"], q["split"] = p["quandle"], "test"
+        with gzip.open(os.path.join(wb, "problems.jsonl.gz"), "at", encoding="utf-8") as f:
+            f.write(json.dumps(q) + "\n")
+        problems_now = problems + [q]
+        held_now = {problem_key(x) for x in problems_now if x["split"] != "train"}
+        assert extract_paths(ex, rnd=1) == 0
+        finfo = json.load(open(os.path.join(wl, "extract_paths_r1.json"), encoding="utf-8"))
+        rst = load_stores(wl, ("train_paths_r1", "val_paths_r1"))
+        best = best_found([r for r in load_found(found_dir(cargs)) if r["round"] < 1])
+        for s, st_ in rst.items():
+            old = paths["train_paths" if s.startswith("train") else "val_paths"]
+            used_lines = set(st_["line"][st_["src"] == SRC_FOUND].tolist())
+            for x in range(len(st_)):
+                pp = problems_now[int(st_["line"][x])]
+                if st_["src"][x] == SRC_FOUND:
+                    rows_ = best[int(st_["line"][x])]["path"]
+                    assert len(rows_) < pp["label"].get("upper", 10 ** 9), "a found path replaces only a longer one"
+                else:
+                    rows_ = pp["label"]["path"]
+                    assert int(st_["line"][x]) not in used_lines, "a problem's states are all recorded or all found"
+                P = replay(to_pd(pp["pd"]), [Move(*r) for r in rows_[:int(st_["step"][x])]])[0]
+                if s.startswith("train"):
+                    assert X.key_of(P) not in held_now, "a held-out diagram among the training paths"
+                assert st_["upper"][x] == len(rows_) - st_["step"][x] and st_["crossings"][x] == len(P)
+                B1, t1 = st_.batch([x])
+                assert FE.move_of(FE.encode(P), np.array([B1.kind[t1][0], B1.a[t1][0], B1.b[t1][0]])) == \
+                    Move(*rows_[int(st_["step"][x])]), (s, x)
+            # the recorded states are --extract-paths' ones, but those of the problems a found path replaces
+            keep = lambda S_: {(int(a), int(b), int(c)) for a, b, c in zip(S_["line"], S_["step"], S_["src"])
+                               if c != SRC_FOUND and int(a) not in used_lines}
+            assert keep(st_) == keep(old) and len(st_) - (st_["src"] == SRC_FOUND).sum() == len(keep(old))
+        tp = rst["train_paths_r1"]
+        mine = np.flatnonzero(tp["line"] == lines[p["id"]])
+        want, P = [], to_pd(p["pd"])
+        for x, m in enumerate(Fa.moves):
+            if X.key_of(P) not in held_now:
+                want.append(x)
+            P = apply(P, m)[0]
+        assert 1 not in want and sorted(tp["step"][mine].tolist()) == want, \
+            "the planted tangle: A*'s path, without the held-out diagram after its first move"
+        assert finfo["skipped"].get("found tangles", 0) >= 1 and finfo["passed"], finfo
+        # training on the found paths lowers their imitation loss
+        a = SimpleNamespace(**{**base, "model": "M2", "name": "M9", "epochs": 4, "paths_source": "all",
+                               "paths_round": 1, "found_share": 0.34, "tangle_batch": 24})
+        assert train(a) == 0
+        h = torch.load(os.path.join(wl, "M9", "model.pt"), weights_only=False)["history"]
+        assert h[-1]["train_imit_found"] < h[0]["train_imit_found"], h
+        assert ("val_imit_nll_found" in h[-1]) == bool((rst["val_paths_r1"]["src"] == SRC_FOUND).any())
+        assert offline(SimpleNamespace(out=wl, name="M9", threads=2, paths_round=1)) == 0
+        print(f"extract-found: {finfo['found_used']}; the shortest path per problem, replacing the recorded states, "
+              f"nothing held out; training lowers the found moves' loss; {time.time() - t0:.0f}s")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nall self-test checks passed ({time.time() - t0:.0f}s)")
@@ -1719,7 +2088,8 @@ def self_test(args) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group(required=True)
-    for m in ("extract", "extract_paths", "extract_colors", "train", "offline", "bench", "summary", "self_test"):
+    for m in ("extract", "extract_paths", "extract_colors", "train", "offline", "bench", "summary", "self_test",
+              "collect", "extract_found", "found_summary"):
         mode.add_argument("--" + m.replace("_", "-"), action="store_true", dest="do_" + m)
     ap.add_argument("--bench-dir", dest="bench", default="data/bench")
     ap.add_argument("--out", default="data/learn")
@@ -1767,11 +2137,28 @@ def main() -> int:
                     help="only the problems whose family starts with one of these, separated by ';'")
     ap.add_argument("--methods", default=None,
                     help="--summary: only these guided methods, e.g. 'M2 levin,M2 levin+v', separated by ','")
+    # expert iteration (step 9)
+    ap.add_argument("--round", type=int, default=None,
+                    help="--collect: the round searching; --extract-found: the round's stores, from the rounds before")
+    ap.add_argument("--collect-sources", default="unknots,climbs")
+    ap.add_argument("--collect-splits", default="train,val")
+    ap.add_argument("--collect-searches", default="beamnov,beam",
+                    help="--collect: each in turn, until one solves")
+    ap.add_argument("--paths-round", type=int, default=None,
+                    help="--train, --offline: {train,val}_paths_r<k>.npz instead of {train,val}_paths.npz")
+    ap.add_argument("--found-share", type=float, default=0.0,
+                    help="--train: of the paths batch, the states along paths found (with --paths-round)")
     args = ap.parse_args()
     if args.threads is None:
-        args.threads = 1 if args.do_bench else 2
+        args.threads = 1 if args.do_bench or args.do_collect else 2
+    if (args.do_collect or args.do_extract_found) and args.round is None:
+        ap.error("--collect and --extract-found need --round")
     if args.do_self_test:
         return self_test(args)
+    if args.do_extract_found:
+        return extract_paths(args, rnd=args.round)
+    if args.do_found_summary:
+        return found_summary(args)
     if args.do_extract:
         return extract(args)
     if args.do_extract_paths:
@@ -1786,9 +2173,11 @@ def main() -> int:
         return summary(args)
     args.name = args.name or args.model
     if not args.name:
-        ap.error("--offline and --bench need --name (or --model)")
+        ap.error("--offline, --bench and --collect need --name (or --model)")
     if args.do_offline:
         return offline(args)
+    if args.do_collect:
+        return collect(args)
     return run_bench(args)
 
 
